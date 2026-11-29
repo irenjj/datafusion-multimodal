@@ -28,13 +28,14 @@ use datafusion_physical_plan::{
 };
 use datafusion_session::Session;
 
-use super::logical::{LlmNode, validate_media_field};
-use super::options::ParsedOptions;
-use super::stream::{Dispatch, LlmMetrics, LlmStream};
-use super::{LlmOptions, LlmProviderRegistry, OnError, TaskKind};
-use crate::{
-    CheckpointOutputColumn, CheckpointableTarget, MediaResolver, ObjectStoreMediaResolver,
+use super::logical::{
+    LlmNode, is_binary, is_binary_media_envelope, media_item, validate_media_field,
 };
+use super::options::ParsedOptions;
+use super::stream::{Dispatch, LlmMetrics, LlmStream, configured_media_resolver};
+use super::transform::OUTPUT_MIME_KEY;
+use super::{LlmOptions, LlmProviderRegistry, OnError, TaskKind};
+use crate::{CheckpointOutputColumn, CheckpointableTarget, MediaResolver};
 
 /// Plans an [`LlmNode`] with the coordinator session's registry, or the built-in
 /// mock registry when the session has no registry extension.
@@ -74,12 +75,11 @@ pub fn plan_llm(
     let secondary = if let Some(candidate) = node.candidate_expr() {
         Some(SecondaryInput::Candidate(compile(candidate)?))
     } else {
-        let media = node
-            .media_expr()
-            .map(|expr| compile(expr).map(MediaPlan::new))
-            .transpose()?;
-        bind_session_media(media, node.task_kind(), session.config())?
-            .map(SecondaryInput::Media)
+        node.media_expr().map(compile).transpose()?.map(|expr| {
+            SecondaryInput::Media(
+                MediaPlan::new(expr).with_session_resolver(session.config()),
+            )
+        })
     };
     Ok(Some(Arc::new(LlmExec::build_with_registry(
         Arc::clone(input),
@@ -98,6 +98,8 @@ pub fn plan_llm(
 pub struct MediaPlan {
     pub(super) expr: Arc<dyn PhysicalExpr>,
     pub(super) resolver: Option<Arc<dyn MediaResolver>>,
+    pub(super) unwrap_envelope: bool,
+    pub(super) inline_mime: Option<String>,
 }
 
 impl fmt::Debug for MediaPlan {
@@ -113,7 +115,14 @@ impl MediaPlan {
         Self {
             expr,
             resolver: None,
+            unwrap_envelope: false,
+            inline_mime: None,
         }
+    }
+
+    fn with_session_resolver(mut self, config: &SessionConfig) -> Self {
+        self.resolver = configured_media_resolver(config);
+        self
     }
 
     /// Attach an explicit resolver when building a plan with a provider registry.
@@ -127,43 +136,6 @@ impl MediaPlan {
     pub fn expr(&self) -> &Arc<dyn PhysicalExpr> {
         &self.expr
     }
-}
-
-fn bind_session_media(
-    media: Option<MediaPlan>,
-    kind: TaskKind,
-    config: &SessionConfig,
-) -> Result<Option<MediaPlan>> {
-    let Some(media) = media else {
-        return if kind == TaskKind::Vision {
-            plan_err!("Vision requires a media expression")
-        } else {
-            Ok(None)
-        };
-    };
-    if kind == TaskKind::Chat {
-        return plan_err!("Only vision inference accepts media for chat completions");
-    }
-    let resolver = config
-        .get_extension::<ObjectStoreMediaResolver>()
-        .map(|resolver| resolver as Arc<dyn MediaResolver>)
-        .or_else(|| {
-            config
-                .get_extension::<Arc<dyn MediaResolver>>()
-                .map(|resolver| Arc::clone(resolver.as_ref()))
-        })
-        .ok_or_else(|| {
-            if kind == TaskKind::Embed {
-                plan_datafusion_err!(
-                    "Embed requires a media resolver extension in SessionConfig. Legacy v2 workers reject this plan with: Only vision inference accepts media"
-                )
-            } else {
-                plan_datafusion_err!(
-                    "{kind:?} requires a media resolver extension in SessionConfig"
-                )
-            }
-        })?;
-    Ok(Some(media.with_resolver(resolver)))
 }
 
 #[derive(Debug, Clone)]
@@ -277,7 +249,8 @@ impl LlmExec {
         )
     }
 
-    /// Builds an operator for the given task. Vision requires a media expression and a resolver.
+    /// Builds an operator for the given task. Vision requires a media expression.
+    /// URI and media reference expressions require a resolver.
     ///
     /// # Errors
     /// Returns a planning error for incompatible media, options, or provider settings.
@@ -333,7 +306,7 @@ impl LlmExec {
     fn build_with_registry(
         input: Arc<dyn ExecutionPlan>,
         prompt: Arc<dyn PhysicalExpr>,
-        secondary: Option<SecondaryInput>,
+        mut secondary: Option<SecondaryInput>,
         kind: TaskKind,
         model: String,
         options_json: &str,
@@ -346,23 +319,33 @@ impl LlmExec {
         if output_col.trim().is_empty() {
             return plan_err!("LlmExec output column must be non-empty");
         }
-        match (kind, &secondary) {
+        match (kind, &mut secondary) {
             (TaskKind::Chat, Some(SecondaryInput::Media(_))) => {
                 return plan_err!(
                     "Only vision inference accepts media for chat completions"
                 );
             }
-            (_, Some(SecondaryInput::Media(media))) if media.resolver.is_some() => {
-                validate_media_field(
-                    media.expr.return_field(input.schema().as_ref())?.as_ref(),
-                    kind,
-                )?;
+            (_, Some(SecondaryInput::Media(media))) => {
+                let field = media.expr.return_field(input.schema().as_ref())?;
+                validate_media_field(&field, kind)?;
+                media.unwrap_envelope = is_binary_media_envelope(&field);
+                media.inline_mime = field.metadata().get(OUTPUT_MIME_KEY).cloned();
+                if media.resolver.is_none()
+                    && !media.unwrap_envelope
+                    && !is_binary(media_item(&field).data_type())
+                {
+                    if kind == TaskKind::Embed {
+                        return plan_err!(
+                            "Embed requires a media resolver extension in SessionConfig. Legacy v2 workers reject this plan with: Only vision inference accepts media"
+                        );
+                    }
+                    return plan_err!(
+                        "{kind:?} requires a media resolver extension in SessionConfig"
+                    );
+                }
             }
             (TaskKind::Vision, _) => {
-                return plan_err!("Vision requires a media expression and resolver");
-            }
-            (_, Some(SecondaryInput::Media(_))) => {
-                return plan_err!("{kind:?} requires a media resolver");
+                return plan_err!("Vision requires a media expression");
             }
             (TaskKind::Rerank, None) => {
                 return plan_err!("Rerank requires a text candidate or media expression");
@@ -456,7 +439,7 @@ impl LlmExec {
             );
         }
         let config = ctx.session_config();
-        let media = bind_session_media(media, kind, config)?;
+        let media = media.map(|media| media.with_session_resolver(config));
         let registry = worker_registry(ctx)?;
         Self::try_new_task_with_registry(
             input,

@@ -8,6 +8,7 @@ mod backend;
 #[cfg(feature = "http")]
 mod http;
 mod image;
+mod image_ops;
 mod logical;
 mod options;
 mod physical;
@@ -15,6 +16,7 @@ mod schema;
 #[cfg(feature = "session")]
 mod session;
 mod stream;
+pub(crate) mod transform;
 
 pub use backend::{
     CancellationToken, LlmBackend, LlmBackendError, LlmBatchResponse, LlmEmbedInput,
@@ -34,6 +36,7 @@ pub use session::{
     session_context_with_ai, session_context_with_ai_config,
     session_context_with_ai_registry,
 };
+pub use transform::plan_media_transform;
 
 use std::sync::Arc;
 
@@ -49,7 +52,7 @@ pub enum TaskKind {
     Chat,
     /// Text or multimodal embedding.
     Embed,
-    /// Text completion with one or more ordered images per prompt.
+    /// Text completion with one or more ordered media items per prompt.
     Vision,
     /// Score candidate documents against one query per request.
     Rerank,
@@ -85,6 +88,16 @@ pub fn marker_udf() -> Arc<ScalarUDF> {
 #[doc(hidden)]
 pub fn multimodal_marker_udfs() -> [Arc<ScalarUDF>; 3] {
     [TaskKind::Embed, TaskKind::Vision, TaskKind::Rerank].map(marker)
+}
+
+/// Creates the SQL markers for asynchronous media transforms.
+///
+/// # Public Only for Internal Use:
+/// This is not a public API and is for internal use only; see [API policy] for details.
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub fn media_transform_marker_udfs() -> impl Iterator<Item = Arc<ScalarUDF>> {
+    transform::marker_udfs()
 }
 
 fn marker(kind: TaskKind) -> Arc<ScalarUDF> {

@@ -476,6 +476,40 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features sessio
 cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session --test llm rerank_rejects_h264_media_before_resolving
 ```
 
+## AI MP4 time windows and media transforms
+
+`mp4_clip(media, start_ms, end_ms[, options_json])` selects a half-open window on the first video track's presentation timeline. Start and end are nonnegative `Int64` millisecond expressions and may come from columns. The clip starts at the most recent usable sync sample at or before the requested start, such as an H.264 IDR. The remux copies compressed samples and codec configuration and retains the decode order needed for the selected presentation window. The end is aligned to whole sample intervals. An end beyond the visible video duration or a window without a usable sync sample fails the row.
+
+`keep_audio` defaults to `false`. Set it to `true` to keep overlapping audio packets, align them with the clipped video, and preserve any leading audio delay. `max_samples` defaults to 65,536 and caps the source samples across retained tracks. `max_clip_bytes` defaults to 32 MiB and caps the remuxed container, including metadata. The remuxer accepts a byte limit up to 128 MiB. The SQL executor also enforces a 32 MiB cap per input and output item. The MP4 must be self-contained and non-fragmented. The edit list can contain one normal-rate media edit and an optional leading empty edit.
+
+The executor loads the complete MP4 into memory before remuxing. It currently resolves each reference within its row and uses the full input bytes to find `moov`. The output field declares `video/mp4`. The OpenAI-compatible backend sends a `video_url` content block with a `data:video/mp4;base64,...` URL for `vlm()` and multimodal `embed()`. The inference operators enforce their own `max_media_bytes` limit (8 MiB by default) and row media budget. The existing image-only request bodies retain their encoding.
+
+The `.with_ai()` session registers `mp4_clip` and the three image transforms. A single-media transform accepts Binary, LargeBinary, BinaryView, a URI, or a `df.media_ref` v1 field. Binary data stays inline. URIs and media references use the session's resolver. `image_grid` takes a List, LargeList, or FixedSizeList of these media types. The image transforms support JPEG and supported 8-bit PNG inputs.
+
+| Transform                                       | Options                                                                                                                                                                                                                 |
+| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `image_crop(media, x, y, w, h[, options_json])` | `coord_mode` is `pixel` (default) or `normalized` in `[0, 1]`. `clamp` defaults to `true`. `max_edge` bounds the resized crop's longest side. `output_format` defaults to `preserve`.                                   |
+| `image_grid(images, cols[, options_json])`      | Positive `cols` sets the column count. `cell_max_edge` defaults to 384 pixels, `gap_px` to zero, `padding_rgb` to black, and `output_format` to `jpeg`. NULL items leave empty cells. The canvas limit is 64 Mi pixels. |
+| `image_transcode(media[, options_json])`        | `output_format` defaults to `preserve` and `max_edge` bounds the longest side. With `preserve`, an image already within the bound keeps its original bytes after validation.                                            |
+
+Image transforms accept `jpeg`, `png`, or `preserve` for `output_format` and `jpeg_quality` from 1 to 100 (default 85). Crop and transcode keep the selected image size by default. The transforms accept constant JSON options and `inflight_limit` (default 4). The `on_error` modes are `raise`, `log`, `ignore`, and `envelope`. The aliases `fail` and `null` map to `raise` and `ignore`. `mp4_clip` also accepts NULL for omitted options. `envelope` exposes row diagnostics as `df.ai_error<Binary>`. When used as an input to `vlm()` or `embed()`, a failed envelope produces a NULL inference result and skips the provider request. Queries with an `LlmNode` or a media transform extension use the AI session's extension planner even when the builder inherited a custom planner.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --lib -E 'test(mp4::clip::tests)'
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test media_transforms
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test video_http
+```
+
+## AI object store range coalescing
+
+`ObjectStoreMediaResolver::resolve_batch` groups nonempty bounded ranges by store instance (`Arc` pointer identity) and object path, then sorts by start offset. It merges overlapping or nearby reads while the gap is at most 1 MiB and the combined span is at most 16 MiB by default. `with_coalesce_limits` sets both thresholds in bytes. A zero span disables coalescing. The requested `max_bytes` applies to each reference. Results retain the original order and eligible ranges share the merged response's byte buffer. Each range independently checks its ETag and uses the store's content type or the reference's MIME type. Failed or mismatched spans and ineligible ranges fall back to `resolve` in input order.
+
+Separate `Arc` instances for the same backing store create distinct groups. `MediaTransformExec` calls `resolve` per reference within each row, so its SQL path does not use coalescing yet.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --no-default-features --features runtime --test media_batch
+```
+
 ## Evidence
 
 Start from a clean checkout with Bash, Git, GNU coreutils and `jq` on PATH. Store evidence outside the checkout. Use a separate lane name per command and a fresh output directory for a rerun.

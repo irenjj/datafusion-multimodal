@@ -20,9 +20,11 @@ use datafusion_expr::{LogicalPlan, UserDefinedLogicalNode};
 use datafusion_physical_plan::ExecutionPlan;
 use datafusion_session::Session;
 
+use super::transform::MediaTransformNode;
 use super::{
     LlmNode, LlmProviderRegistry, install_analyzer_rule, marker_expr_planner, marker_udf,
-    multimodal_marker_udfs, optimizer, plan_llm,
+    media_transform_marker_udfs, multimodal_marker_udfs, optimizer, plan_llm,
+    plan_media_transform,
 };
 use crate::mp4_keyframe_refs_udf;
 
@@ -34,8 +36,8 @@ use crate::mp4_keyframe_refs_udf;
 /// opt-in. Set the [`SessionConfig`] before registering AI, since replacing the
 /// config afterwards also replaces its extensions.
 ///
-/// An existing [`QueryPlanner`] still handles queries without an [`LlmNode`].
-/// For queries containing an [`LlmNode`], AI registration uses a
+/// An existing [`QueryPlanner`] still handles queries without an AI operator.
+/// For queries containing inference or media transforms, AI registration uses a
 /// [`DefaultPhysicalPlanner`] with [`LlmExtensionPlanner`]. To use a custom
 /// planner for those queries too, include [`LlmExtensionPlanner`] among its
 /// extension planners and set the custom planner after registering AI.
@@ -86,7 +88,10 @@ fn register(
     config.set_extension(Arc::clone(&registry));
 
     let [embed, vlm, rerank] = multimodal_marker_udfs();
-    let ai_functions = [marker_udf(), embed, vlm, rerank, mp4_keyframe_refs_udf()];
+    let ai_functions = [marker_udf(), embed, vlm, rerank, mp4_keyframe_refs_udf()]
+        .into_iter()
+        .chain(media_transform_marker_udfs())
+        .collect::<Vec<_>>();
     let functions = builder.scalar_functions().get_or_insert_with(Vec::new);
     functions
         .retain(|existing| !ai_functions.iter().any(|udf| udf.name() == existing.name()));
@@ -161,6 +166,15 @@ impl ExtensionPlanner for LlmExtensionPlanner {
         session: &dyn Session,
         planning_ctx: &PhysicalPlanningContext,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+        if let Some(transform) = plan_media_transform(
+            node,
+            logical_inputs,
+            physical_inputs,
+            session,
+            planning_ctx,
+        )? {
+            return Ok(Some(transform));
+        }
         plan_llm(node, logical_inputs, physical_inputs, session, planning_ctx)
     }
 }
@@ -182,7 +196,8 @@ impl QueryPlanner for AiQueryPlanner {
         if let Some(previous) = &self.previous {
             let traversal = logical_plan.apply_with_subqueries(|plan| {
                 if matches!(plan, LogicalPlan::Extension(extension)
-                    if extension.node.as_any().is::<LlmNode>())
+                    if extension.node.as_any().is::<LlmNode>()
+                        || extension.node.as_any().is::<MediaTransformNode>())
                 {
                     return Ok(TreeNodeRecursion::Stop);
                 }
@@ -208,7 +223,17 @@ mod tests {
     use datafusion_physical_plan::{collect, displayable};
 
     async fn assert_ai_wiring(state: SessionState) -> Result<()> {
-        for name in ["llm", "embed", "vlm", "rerank", "mp4_keyframe_refs"] {
+        for name in [
+            "llm",
+            "embed",
+            "vlm",
+            "rerank",
+            "mp4_keyframe_refs",
+            "image_crop",
+            "image_grid",
+            "image_transcode",
+            "mp4_clip",
+        ] {
             assert!(state.scalar_functions().contains_key(name), "{name}");
         }
         assert_eq!(

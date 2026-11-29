@@ -13,8 +13,10 @@ use tokio::sync::Semaphore;
 
 use super::TaskKind;
 use super::options::{LlmOptions, validate_inflight_limit};
+use crate::media::is_transient_media_error;
+use crate::sanitize::sanitized_detail;
 use crate::{ErrorCode, ResolvedMedia};
-use datafusion_common::{Result, plan_datafusion_err, plan_err};
+use datafusion_common::{DataFusionError, Result, plan_datafusion_err, plan_err};
 
 pub use tokio_util::sync::CancellationToken;
 
@@ -202,6 +204,23 @@ impl Display for LlmBackendError {
 impl std::error::Error for LlmBackendError {}
 
 impl LlmBackendError {
+    pub(super) fn media_error(error: &DataFusionError) -> Self {
+        let detail = sanitized_detail(&error.strip_backtrace())
+            .unwrap_or_else(|| "could not resolve the media reference".into());
+        let message = format!("media: {detail}");
+        if is_transient_media_error(error) {
+            Self::Transient {
+                status: None,
+                message,
+            }
+        } else {
+            Self::Permanent {
+                status: None,
+                message,
+            }
+        }
+    }
+
     pub(super) fn classification(&self) -> (ErrorCode, bool) {
         match self {
             Self::RateLimited { .. } => (ErrorCode::RateLimited, true),
