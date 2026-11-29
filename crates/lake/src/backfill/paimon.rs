@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::borrow::Cow;
+
 use arrow::array::RecordBatch;
 use arrow::datatypes::{Schema, SchemaRef};
 use datafusion_common::{Result, plan_datafusion_err, plan_err};
@@ -16,6 +18,7 @@ use paimon::spec::{DataFileMeta, TableSchema};
 use serde::{Deserialize, Serialize};
 
 use crate::media::external;
+use crate::paimon_storage::PaimonStorageConfigs;
 
 use super::BackfillRuntime;
 use super::plan::validate_columns;
@@ -201,6 +204,22 @@ pub async fn prepare_paimon_backfill(
     Ok((PaimonBackfillPlan(plan), units))
 }
 
+/// Plan a backfill with locally resolved FileIO for a filesystem-managed
+/// main-branch table. Without a match, use the table's existing FileIO.
+///
+/// # Public Only for Internal Use:
+/// See the [internal API policy] for details.
+/// [internal API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub async fn prepare_paimon_backfill_with_storage(
+    table: &Table,
+    columns: &Schema,
+    storage: &PaimonStorageConfigs,
+) -> Result<(PaimonBackfillPlan, Vec<PaimonBackfillUnit>)> {
+    let table = bind_storage(table, storage)?;
+    prepare_paimon_backfill(&table, columns).await
+}
+
 /// Stage only the new columns in increasing physical row-ID order, with one
 /// position per row in the unit. Use NULL placeholders for deleted rows and
 /// use [`PaimonBackfillPlan::input_schema`] for every batch.
@@ -224,6 +243,36 @@ pub async fn write_paimon_backfill_unit<'a>(
     attempt_id: &str,
     batches: impl Stream<Item = Result<RecordBatch>> + Send,
     _runtime: impl Into<BackfillRuntime<'a>>,
+) -> Result<PaimonBackfillReceipt> {
+    write_unit(table, plan, unit, attempt_id, batches).await
+}
+
+/// Stage a unit as in [`write_paimon_backfill_unit`] using locally resolved
+/// FileIO for a filesystem-managed main-branch table. Without a match, use
+/// the table's existing FileIO.
+///
+/// # Public Only for Internal Use:
+/// See the [internal API policy] for details.
+/// [internal API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub async fn write_paimon_backfill_unit_with_storage(
+    table: &Table,
+    plan: &PaimonBackfillPlan,
+    unit: &PaimonBackfillUnit,
+    attempt_id: &str,
+    batches: impl Stream<Item = Result<RecordBatch>> + Send,
+    storage: &PaimonStorageConfigs,
+) -> Result<PaimonBackfillReceipt> {
+    let table = bind_storage(table, storage)?;
+    write_unit(&table, plan, unit, attempt_id, batches).await
+}
+
+async fn write_unit(
+    table: &Table,
+    plan: &PaimonBackfillPlan,
+    unit: &PaimonBackfillUnit,
+    attempt_id: &str,
+    batches: impl Stream<Item = Result<RecordBatch>> + Send,
 ) -> Result<PaimonBackfillReceipt> {
     if !plan.0.units().contains(&unit.0) {
         return plan_err!("Paimon backfill unit is not in the pinned plan");
@@ -269,6 +318,51 @@ pub async fn finalize_paimon_backfill(
     Box::pin(commit_backfill(table, &plan.0, &winners))
         .await
         .map_err(external)
+}
+
+/// Publish a filesystem-managed main-branch backfill as in
+/// [`finalize_paimon_backfill`] with locally resolved FileIO. Without a match,
+/// use the table's existing FileIO.
+///
+/// # Public Only for Internal Use:
+/// See the [internal API policy] for details.
+/// [internal API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub async fn finalize_paimon_backfill_with_storage(
+    table: &Table,
+    plan: &PaimonBackfillPlan,
+    receipts: &[PaimonBackfillReceipt],
+    storage: &PaimonStorageConfigs,
+) -> Result<i64> {
+    let table = bind_storage(table, storage)?;
+    finalize_paimon_backfill(&table, plan, receipts).await
+}
+
+fn bind_storage<'a>(
+    table: &'a Table,
+    storage: &PaimonStorageConfigs,
+) -> Result<Cow<'a, Table>> {
+    let Some(file_io) = storage.file_io(table.location())? else {
+        return Ok(Cow::Borrowed(table));
+    };
+    // Reconstructing a filesystem handle would discard catalog and branch identity.
+    if table.rest_table_uuid().is_some()
+        || table.is_branch_reference()
+        || !table.is_main_branch()
+    {
+        return plan_err!(
+            "Paimon backfill requires the main branch of a filesystem-managed table"
+        );
+    }
+    Table::from_resolved_schema(
+        file_io,
+        table.identifier().clone(),
+        table.location().to_owned(),
+        table.schema().clone(),
+        table.branch(),
+    )
+    .map(Cow::Owned)
+    .map_err(external)
 }
 
 fn validate_table(schema: &TableSchema) -> Result<()> {

@@ -57,5 +57,6 @@ lance-table = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd54
 lance-testing = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false, features = [
     "datafusion",
 ] }
+object_store = { workspace = true, features = ["aws"] }
 tempfile = { workspace = true }
 tokio = { workspace = true }

@@ -42,6 +42,7 @@ use url::Url;
 use crate::dist::LakeRuntimeConfig;
 use crate::filter;
 use crate::media::{external, media_array};
+use crate::paimon_storage::PaimonStorageConfigs;
 use crate::scan::{LakeScan, ScanHandle, make_batch, projected_schema, scan_plan};
 use crate::split::{LakeSplitExt, LakeSplitPayload, paimon_ranges, partition_key};
 use crate::stores::dataset_url;
@@ -100,8 +101,34 @@ impl PaimonReadOnlyTable {
         snapshot_id: Option<i64>,
         options: &LakeTableOptions,
     ) -> Result<Self> {
+        Self::open_path_with_storage(
+            table_uri,
+            snapshot_id,
+            options,
+            &PaimonStorageConfigs::default(),
+        )
+        .await
+    }
+
+    /// Open a pinned Paimon snapshot with FileIO resolved from local storage
+    /// settings. Without a matching binding, use the URI scheme as in
+    /// [`Self::open_path`].
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub async fn open_path_with_storage(
+        table_uri: &str,
+        snapshot_id: Option<i64>,
+        options: &LakeTableOptions,
+        storage: &PaimonStorageConfigs,
+    ) -> Result<Self> {
         let location = direct_table_location(table_uri)?;
-        let file_io = default_paimon_file_io(&location)?;
+        let file_io = match storage.file_io(&location)? {
+            Some(io) => io,
+            None => default_paimon_file_io(&location)?,
+        };
         let manager = SnapshotManager::new(file_io.clone(), location.to_string());
         let snapshot = resolve_snapshot(&manager, snapshot_id).await?;
         let table = direct_table(file_io, &location, snapshot.schema_id()).await?;
