@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::path::absolute;
 use std::sync::Arc;
 
-use datafusion::common::{Result, plan_datafusion_err, plan_err};
+use datafusion::common::{Result, TableReference, plan_datafusion_err, plan_err};
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 #[cfg(feature = "ai")]
@@ -31,11 +31,14 @@ use datafusion_dist::{
 };
 #[cfg(feature = "ai")]
 use datafusion_dist::{DistExtensionRegistry, LlmExecCodec};
+#[cfg(feature = "lake")]
+use datafusion_dist::{LanceBackfillJob, LanceIndexKind};
 #[cfg(all(feature = "lake", feature = "ai"))]
 use datafusion_lake::LakeMediaResolver;
 #[cfg(feature = "lake")]
 use datafusion_lake::{
-    LakeObjectStores, LakeTableOptions, LanceReadOnlyTable, dist::LakeRuntimeConfig,
+    LakeObjectStores, LakeTableOptions, LanceReadOnlyTable, PaimonReadOnlyTable,
+    backfill::BackfillReceipt, dist::LakeRuntimeConfig,
 };
 #[cfg(feature = "lake")]
 use lance::dataset::builder::DatasetBuilder;
@@ -48,13 +51,23 @@ use url::{ParseError, Position, Url};
 const SCHEMA: &str = "df-stage-job-v1";
 const PROVIDERS_ENV: &str = "DF_DIST_LLM_PROVIDERS";
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct PlanningOptions {
     pub(super) sql: String,
+    #[serde(default)]
     pub(super) tables: Vec<String>,
+    #[serde(default)]
     pub(super) stage_tables: Vec<String>,
+    #[serde(default)]
     pub(super) stage_dlq_tables: Vec<String>,
     #[cfg(feature = "lake")]
+    #[serde(default)]
     pub(super) lance_tables: Vec<String>,
+    #[cfg(feature = "lake")]
+    #[serde(default)]
+    pub(super) paimon_tables: Vec<String>,
+    #[serde(default)]
     pub(super) sink: SinkOptions,
     pub(super) output_root: Option<String>,
 }
@@ -105,50 +118,55 @@ impl StageJob {
             .map(Location::parse)
             .transpose()?;
         #[cfg(feature = "lake")]
-        let lake = !options.lance_tables.is_empty();
+        let lake = !options.lance_tables.is_empty() || !options.paimon_tables.is_empty();
         #[cfg(not(feature = "lake"))]
         let lake = false;
         let ctx = session(lake)?;
+        let bindings = options.bindings(&ctx)?;
         for origin in &input_stores {
             Location::parse(origin)?.register(&ctx)?;
         }
-        for table in &options.tables {
-            let (name, path) = table_binding(table, "--table")?;
-            let source = Location::parse(path)?;
+        #[cfg(feature = "lake")]
+        let mut lance_bindings = Vec::new();
+        for (flag, name, source) in bindings {
             source.register_input(&ctx, &mut input_stores)?;
-            let path = source.input_path()?;
-            ctx.register_parquet(name, path, ParquetReadOptions::default())
-                .await?;
-        }
-        for (flag, tables) in [
-            ("--stage-table", &options.stage_tables),
-            ("--stage-dlq-table", &options.stage_dlq_tables),
-        ] {
-            for table in tables {
-                let (name, path) = table_binding(table, flag)?;
-                let source = Location::parse(path)?;
-                source.register_input(&ctx, &mut input_stores)?;
-                let stage = source.open_stage(&ctx).await?;
-                let provider = if flag == "--stage-dlq-table" {
-                    stage.dlq_table()
-                } else {
-                    stage.data_table()
-                };
-                ctx.register_table(name, provider)?;
+            match flag {
+                "--table" => {
+                    ctx.register_parquet(
+                        name,
+                        source.input_path()?,
+                        ParquetReadOptions::default(),
+                    )
+                    .await?;
+                }
+                #[cfg(feature = "lake")]
+                "--lance-table" => lance_bindings.push((name, source)),
+                #[cfg(feature = "lake")]
+                "--paimon-table" => {
+                    let table = PaimonReadOnlyTable::open_path(
+                        source.0.as_str(),
+                        None,
+                        &LakeTableOptions::default(),
+                    )
+                    .await?;
+                    ctx.register_table(name, Arc::new(table))?;
+                }
+                _ => {
+                    let stage = source.open_stage(&ctx).await?;
+                    let provider = if flag == "--stage-dlq-table" {
+                        stage.dlq_table()
+                    } else {
+                        stage.data_table()
+                    };
+                    ctx.register_table(name, provider)?;
+                }
             }
         }
         #[cfg(feature = "lake")]
         if lake {
-            let mut bindings = Vec::with_capacity(options.lance_tables.len());
-            for table in &options.lance_tables {
-                let (name, path) = table_binding(table, "--lance-table")?;
-                let source = Location::parse(path)?;
-                source.register_input(&ctx, &mut input_stores)?;
-                bindings.push((name, source));
-            }
             let stores = lake_object_stores(&ctx, &input_stores)?;
             register_lake_runtime(&ctx, &stores);
-            for (name, source) in bindings {
+            for (name, source) in lance_bindings {
                 let table = LanceReadOnlyTable::open_with_stores(
                     source.0.as_str(),
                     None,
@@ -291,6 +309,51 @@ impl StageJob {
     }
 }
 
+impl PlanningOptions {
+    fn bindings(
+        &self,
+        ctx: &SessionContext,
+    ) -> Result<Vec<(&'static str, &str, Location)>> {
+        let config = ctx.state();
+        let catalog = &config.config_options().catalog;
+        let groups = [
+            ("--table", &self.tables),
+            ("--stage-table", &self.stage_tables),
+            ("--stage-dlq-table", &self.stage_dlq_tables),
+            #[cfg(feature = "lake")]
+            ("--lance-table", &self.lance_tables),
+            #[cfg(feature = "lake")]
+            ("--paimon-table", &self.paimon_tables),
+        ];
+        let mut names = BTreeSet::new();
+        let mut bindings = Vec::new();
+        for (flag, tables) in groups {
+            for table in tables {
+                let (name, path) = table_binding(table, flag)?;
+                let reference = TableReference::from(name)
+                    .resolve(&catalog.default_catalog, &catalog.default_schema);
+                if !names.insert(reference) {
+                    return plan_err!("Duplicate table name in {flag}");
+                }
+                if flag == "--paimon-table"
+                    && Url::parse(path).is_ok_and(|url| url.scheme() != "file")
+                {
+                    return plan_err!(
+                        "Paimon table bindings currently require a local path or file:// URI"
+                    );
+                }
+                bindings.push((flag, name, Location::parse(path)?));
+            }
+        }
+        if bindings.is_empty() {
+            return plan_err!(
+                "--table is required (or use --stage-table, --stage-dlq-table, --lance-table, or --paimon-table)"
+            );
+        }
+        Ok(bindings)
+    }
+}
+
 pub(super) fn table_binding<'a>(
     table: &'a str,
     flag: &str,
@@ -319,21 +382,82 @@ pub(super) async fn query_stage(
 
 #[cfg(feature = "lake")]
 pub(super) async fn backfill_lance(dataset: &str, root: &str) -> Result<u64> {
-    let ctx = SessionContext::new();
     let dataset = Location::parse(dataset)?;
     let root = Location::parse(root)?;
-    let mut inputs = BTreeSet::new();
-    root.register_input(&ctx, &mut inputs)?;
-    dataset.register_input(&ctx, &mut inputs)?;
-    let stores = lake_object_stores(&ctx, &inputs)?;
+    let (ctx, stores) = connect_lake(&[&root, &dataset])?;
     datafusion_dist::backfill_lance(
         &ctx,
-        ObjectStoreUrl::parse(root.origin())?,
+        root.store_url()?,
         &root.store_path()?,
         dataset.0.as_str(),
         &stores,
     )
     .await
+}
+
+#[cfg(feature = "lake")]
+pub(super) async fn prepare_lance_backfill(
+    dataset: &str,
+    root: &str,
+) -> Result<LanceBackfillJob> {
+    let dataset = Location::parse(dataset)?;
+    let root = Location::parse(root)?;
+    let (ctx, stores) = connect_lake(&[&root, &dataset])?;
+    datafusion_dist::prepare_lance_backfill(
+        &ctx,
+        root.store_url()?,
+        &root.store_path()?,
+        dataset.0.as_str(),
+        &stores,
+    )
+    .await
+}
+
+#[cfg(feature = "lake")]
+pub(super) async fn write_lance_backfill_unit(
+    job: &LanceBackfillJob,
+    fragment: u32,
+    attempt: u32,
+) -> Result<BackfillReceipt> {
+    let dataset = Location::parse(job.dataset_uri())?;
+    let stage = Location::parse(job.stage_store())?;
+    let (ctx, stores) = connect_lake(&[&stage, &dataset])?;
+    datafusion_dist::write_lance_backfill_unit(&ctx, job, fragment, attempt, &stores)
+        .await
+}
+
+#[cfg(feature = "lake")]
+pub(super) async fn finalize_lance_backfill(
+    job: &LanceBackfillJob,
+    receipts: &[BackfillReceipt],
+) -> Result<u64> {
+    let dataset = Location::parse(job.dataset_uri())?;
+    let (_, stores) = connect_lake(&[&dataset])?;
+    datafusion_dist::finalize_lance_backfill(job, receipts, &stores).await
+}
+
+#[cfg(feature = "lake")]
+pub(super) async fn build_lance_index(
+    dataset: &str,
+    column: &str,
+    kind: LanceIndexKind<'_>,
+    name: Option<&str>,
+) -> Result<(u64, String)> {
+    let dataset = Location::parse(dataset)?;
+    let (_, stores) = connect_lake(&[&dataset])?;
+    datafusion_dist::build_lance_index(dataset.0.as_str(), column, kind, name, &stores)
+        .await
+}
+
+#[cfg(feature = "lake")]
+fn connect_lake(locations: &[&Location]) -> Result<(SessionContext, LakeObjectStores)> {
+    let ctx = SessionContext::new();
+    let mut origins = BTreeSet::new();
+    for location in locations {
+        location.register_input(&ctx, &mut origins)?;
+    }
+    let stores = lake_object_stores(&ctx, &origins)?;
+    Ok((ctx, stores))
 }
 
 #[cfg(feature = "lake")]
@@ -745,18 +869,23 @@ mod s3_tests {
 
     #[cfg(feature = "lake")]
     mod loopback;
+    #[cfg(feature = "lake")]
+    mod stage_reads;
 
     #[cfg(feature = "lake")]
     #[tokio::test]
     async fn lance_reuses_registered_s3_store_for_scan_and_backfill() -> Result<()> {
-        lance_s3_roundtrip(Arc::new(object_store::memory::InMemory::new())).await
+        lance_s3_roundtrip(Arc::new(object_store::memory::InMemory::new()), false).await
     }
 
     #[cfg(feature = "lake")]
-    async fn lance_s3_roundtrip(store: Arc<dyn ObjectStore>) -> Result<()> {
+    async fn lance_s3_roundtrip(
+        store: Arc<dyn ObjectStore>,
+        reject_commit: bool,
+    ) -> Result<()> {
         use datafusion::arrow::array::{Int32Array, RecordBatch};
         use datafusion::execution::object_store::ObjectStoreUrl;
-        use lance_table_runtime::InsertBuilder;
+        use lance_table_runtime::{InsertBuilder, WriteParams};
         use object_store::ObjectStoreExt;
 
         let ctx = session(true)?;
@@ -773,6 +902,10 @@ mod s3_tests {
         let fixture = tempfile::tempdir()?;
         let local = fixture.path().join("source data.lance");
         InsertBuilder::new(local.to_str().unwrap())
+            .with_params(&WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            })
             .execute(vec![rows])
             .await
             .map_err(|error| {
@@ -829,14 +962,15 @@ mod s3_tests {
             assert_eq!(binding.origin(), location.origin());
             Ok(store.clone())
         })?;
-        let sink = ParquetSplitSink::try_new(store, &root, job.stage(), &job.options)?;
+        let sink =
+            ParquetSplitSink::try_new(store.clone(), &root, job.stage(), &job.options)?;
         for split in &job.splits {
             let output = worker.execute_split(job.stage(), split).await?;
             let attempt = sink.write_attempt(split, &output.batches).await?;
             sink.commit_split(split, attempt).await?;
         }
         assert_eq!(sink.finalize_stage(&job.splits).await?.output_rows, 2);
-        let version = datafusion_dist::backfill_lance(
+        let backfill = datafusion_dist::prepare_lance_backfill(
             &ctx,
             ObjectStoreUrl::parse(location.origin())?,
             &root,
@@ -844,7 +978,70 @@ mod s3_tests {
             &stores,
         )
         .await?;
+        let readback = Arc::new(stage_reads::StageReads::new(store));
+        let worker = SessionContext::new();
+        worker.register_object_store(&location.0, readback.clone());
+        let mut wire = Vec::new();
+        crate::write_json(&mut wire, &backfill)?;
+        let backfill: LanceBackfillJob = crate::read_json(wire.as_slice())?;
+        let document: serde_json::Value = crate::read_json(wire.as_slice())?;
+        let mut receipts = Vec::new();
+        assert_eq!(backfill.units().len(), 2);
+        for unit in backfill.units() {
+            let receipt = datafusion_dist::write_lance_backfill_unit(
+                &worker,
+                &backfill,
+                unit.fragment_id,
+                0,
+                &stores,
+            )
+            .await?;
+            let winner = document["winners"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|winner| winner["fragment_id"] == unit.fragment_id)
+                .unwrap();
+            let expected = StorePath::parse(format!(
+                "{}/{}",
+                document["stage_root"].as_str().unwrap(),
+                winner["data_rel_path"].as_str().unwrap(),
+            ))?;
+            assert_eq!(readback.take_gets(), [(expected, 1)].into());
+            let mut wire = Vec::new();
+            crate::write_json(&mut wire, &receipt)?;
+            receipts.push(crate::read_json(wire.as_slice())?);
+        }
+        let published =
+            datafusion_dist::finalize_lance_backfill(&backfill, &receipts, &stores).await;
+        if reject_commit {
+            let message = published.unwrap_err().to_string();
+            assert!(message.contains("atomic PutMode::Create"), "{message}");
+            assert!(
+                message.contains("CommitConflict")
+                    || message.contains("Precondition")
+                    || message.contains("AlreadyExists"),
+                "{message}"
+            );
+            assert!(!message.contains("127.0.0.1"), "{message}");
+            let current = LanceReadOnlyTable::open_with_stores(
+                location.0.as_str(),
+                None,
+                &LakeTableOptions::default(),
+                &stores,
+            )
+            .await?;
+            assert_eq!(current.dataset_version(), 1);
+            return Ok(());
+        }
+        let version = published?;
         assert_eq!(version, 2);
+        let stale =
+            datafusion_dist::finalize_lance_backfill(&backfill, &receipts, &stores)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(stale.contains("baseline is stale"), "{stale}");
         let table = LanceReadOnlyTable::open_with_stores(
             location.0.as_str(),
             None,

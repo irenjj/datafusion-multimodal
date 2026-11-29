@@ -43,12 +43,13 @@ class _CommandError(RuntimeError):
 class ServeProcess:
     """One job per daemon, with one request outstanding at a time."""
 
-    def __init__(self, executable, job_id, job, payload, redact):
+    def __init__(self, executable, job_id, job, payload, redact, *, backfill=False):
         self._executable = os.fspath(executable)
         self._job_id = job_id
         self._job = job
         self._payload = payload
         self._redact = redact
+        self._load_command = "load_lance_backfill_job" if backfill else "load_job"
         self._process = None
 
     async def _start(self):
@@ -62,7 +63,7 @@ class ServeProcess:
             stderr=asyncio.subprocess.DEVNULL,
         )
         try:
-            await self._exchange("load_job", job_id=self._job_id, job=self._job)
+            await self._exchange(self._load_command, job_id=self._job_id, job=self._job)
         except _CommandError:
             await self.abort()
             raise
@@ -180,10 +181,13 @@ class ServeCoordinator:
 class DistWorkerActor:
     """Own a worker executable and restart its daemon after a revoked lease."""
 
-    def __init__(self, executable, job_id, job, payload, timeout, resolve, redact):
+    def __init__(self, executable, job_id, job, payload, timeout, resolve, redact, *, backfill=False):
         self._directory = tempfile.TemporaryDirectory(prefix="dist-worker-")
         executable = resolve(executable, self._directory.name, payload)
-        self._session = ServeProcess(executable, job_id, job, payload, redact)
+        self._session = ServeProcess(executable, job_id, job, payload, redact, backfill=backfill)
+        self._command, self._split_field = (
+            ("write_lance_backfill_unit", "fragment_id") if backfill else ("run_split", "split_id")
+        )
         self._timeout = timeout
         self._revoked = -1
         self._current = None
@@ -194,7 +198,8 @@ class DistWorkerActor:
         if self._current is not None:
             raise RuntimeError("Worker already executing a split")
         task = asyncio.create_task(self._session.request(
-            "run_split", split_id=split_id, attempt_id=attempt_id, timeout=self._timeout,
+            self._command, attempt_id=attempt_id, timeout=self._timeout,
+            **{self._split_field: split_id},
         ))
         self._current = (ticket, task)
         try:

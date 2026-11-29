@@ -7,8 +7,10 @@
 import argparse
 from collections import deque
 from collections.abc import Mapping
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import math
 import os
@@ -41,7 +43,7 @@ _WORKER_ENV = _AWS_ENV | {
     "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_CA_CERT_FILE", "OPENAI_CA_CERT_PEM",
     "DF_DIST_LLM_PROVIDERS", "DF_DIST_LLM_PROVIDER", "DF_DIST_LLM_BACKEND",
 }
-_TABLE_FLAGS = ("--table", "--stage-table", "--stage-dlq-table", "--lance-table")
+_TABLE_FLAGS = ("--table", "--stage-table", "--stage-dlq-table", "--lance-table", "--paimon-table")
 
 
 @dataclass(frozen=True)
@@ -79,7 +81,7 @@ def _receipt_artifact(receipt, attempt):
 
 def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
           max_attempts=3, clock=time.monotonic, rate_limiter=None,
-          wait_for_dispatch=None):
+          wait_for_dispatch=None, receipt_matches=None):
     """Plan, execute, commit, and finalize using a worker command adapter.
 
     An executor provides submit(split_id, attempt_id), wait(handles, timeout),
@@ -87,6 +89,8 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
     that the attempt stopped or raise. Only the driver can publish a receipt.
     """
     _validate_dispatch(timeout, concurrency, max_attempts)
+    if receipt_matches is None:
+        receipt_matches = _receipt_artifact
     observes_attempts = rate_limiter is not None and rate_limiter.observes_attempts
     if rate_limiter is not None:
         rate_limiter.set_concurrency(concurrency)
@@ -165,7 +169,7 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
                     retire(handle, error=error)
                     retry(attempt, error)
                     continue
-                valid = _receipt_artifact(receipt, attempt) is not None
+                valid = bool(receipt_matches(receipt, attempt))
                 if expired:
                     executor.cancel(handle)
                 retire(handle, receipt, success=valid and not expired)
@@ -237,6 +241,15 @@ def _invoke(executable, args, *, payload, receipt=None, timeout=None, report_fai
         return json.loads(result.stdout) if result.stdout.strip() else None
     except ValueError:
         raise RuntimeError(f"dist-worker {args[0]} returned invalid JSON") from None
+
+
+def _invoke_attempt(executable, job_path, split_id, attempt_id, *, payload, timeout,
+                    backfill=False, report_failure=False):
+    command, flag = (("write-lance-backfill-unit", "--fragment-id") if backfill
+                     else ("run-split", "--split-id"))
+    return _invoke(executable, [command, "--job", str(job_path), flag, str(split_id),
+                               "--attempt-id", str(attempt_id)],
+                   payload=payload, timeout=timeout, report_failure=report_failure)
 
 
 def _s3_worker_location(worker):
@@ -319,7 +332,7 @@ class WorkerCli:
 
     def __init__(self, executable, sql, tables, job_path, output_root, row_key=None,
                  *, local_executable=None, payload=None, stage_tables=(),
-                 stage_dlq_tables=(), lance_tables=(), prepared=False):
+                 stage_dlq_tables=(), lance_tables=(), paimon_tables=(), prepared=False):
         self.executable = executable
         self.local_executable = local_executable or executable
         self.sql = sql
@@ -327,6 +340,7 @@ class WorkerCli:
         self.stage_tables = stage_tables
         self.stage_dlq_tables = stage_dlq_tables
         self.lance_tables = lance_tables
+        self.paimon_tables = paimon_tables
         self.job_path = Path(job_path)
         self.output_root = output_root
         self.row_key = row_key
@@ -338,7 +352,8 @@ class WorkerCli:
             args = ["plan", "--sql", self.sql, "--out", str(self.job_path),
                     "--output-root", self.output_root]
             for flag, tables in zip(_TABLE_FLAGS, (
-                    self.tables, self.stage_tables, self.stage_dlq_tables, self.lance_tables)):
+                    self.tables, self.stage_tables, self.stage_dlq_tables, self.lance_tables,
+                    self.paimon_tables)):
                 for table in tables:
                     args.extend((flag, table))
             if self.row_key is not None:
@@ -358,7 +373,8 @@ class WorkerCli:
 class RayExecutor:
     """Run one child process per Ray task and return its small JSON receipt."""
 
-    def __init__(self, worker, timeout, address=None, *, confirm_stop=False, report_failure=False):
+    def __init__(self, worker, timeout, address=None, *, confirm_stop=False, report_failure=False,
+                 backfill=False):
         ray = _connect_ray(address)
         self._ray = ray
         self._confirm_stop = confirm_stop
@@ -375,12 +391,12 @@ class RayExecutor:
             with tempfile.TemporaryDirectory(prefix="dist-worker-") as directory:
                 path = Path(directory) / "stage-job.json"
                 path.write_bytes(job)
-                return _invoke(
+                return _invoke_attempt(
                     _worker_executable(executable, directory, payload),
-                    ["run-split", "--job", str(path), "--split-id", str(split_id),
-                     "--attempt-id", str(attempt_id)],
+                    path, split_id, attempt_id,
                     timeout=timeout,
                     payload=payload,
+                    backfill=backfill,
                     report_failure=report_failure,
                 )
 
@@ -444,7 +460,7 @@ def _wait_ready(ray, handles, timeout):
     return ready
 
 
-def _actor_job(stack, worker, args, *, observe_attempts=False):
+def _actor_job(stack, worker, args, *, observe_attempts=False, backfill=False):
     import worker_pool
 
     ray = _connect_ray(args.ray_address)
@@ -457,15 +473,17 @@ def _actor_job(stack, worker, args, *, observe_attempts=False):
         def __init__(self, executable, job_id, job, payload_refs, timeout):
             super().__init__(
                 executable, job_id, job, ray.get(payload_refs[0]), timeout,
-                _worker_executable, _redact,
+                _worker_executable, _redact, backfill=backfill,
             )
 
     executor = worker_pool.RayActorExecutor(
         ray, worker, args.timeout, WorkerActor, _wait_ready, observe_attempts=observe_attempts,
     )
     stack.callback(executor.close)
-    coordinator = worker_pool.ServeCoordinator(worker, executor.job_id)
-    stack.callback(coordinator.close)
+    coordinator = worker
+    if not backfill:
+        coordinator = worker_pool.ServeCoordinator(worker, executor.job_id)
+        stack.callback(coordinator.close)
     pool_size = args.concurrency if args.pool_size is None else args.pool_size
     capacity = int(ray.cluster_resources().get("CPU", 0))
     return coordinator, executor, min(args.concurrency, pool_size, max(1, capacity))
@@ -483,13 +501,14 @@ def _validate_dispatch(timeout, concurrency, max_attempts):
     _positive_int(max_attempts, "--max-attempts")
 
 
-def _validate_scheduler(execution_mode, pool_size, limiter, *, replay=False, ray_address=None):
-    if execution_mode == "local" and replay:
+def _validate_scheduler(execution_mode, pool_size, limiter, *, allow_local=False, ray_address=None):
+    if execution_mode == "local" and allow_local:
         if limiter is not None or pool_size is not None or ray_address is not None:
             raise ValueError("Ray scheduling options require actor or task execution")
         return
     if execution_mode not in ("actor", "task"):
-        raise ValueError("--execution-mode must be actor or task")
+        modes = "local, actor, or task" if allow_local else "actor or task"
+        raise ValueError(f"--execution-mode must be {modes}")
     if pool_size is not None and execution_mode != "actor":
         raise ValueError("--pool-size applies only to actor mode")
     if pool_size is not None:
@@ -528,7 +547,8 @@ def _table_bindings(*groups, required=True):
             names.add(name)
             yield flag, binding
     if required and not names:
-        raise ValueError("Supply at least one --table, --stage-table, --stage-dlq-table or --lance-table")
+        raise ValueError("Supply at least one " + ", ".join(_TABLE_FLAGS[:-1])
+                         + f" or {_TABLE_FLAGS[-1]}")
 
 
 def _read_payload(stream):
@@ -587,7 +607,7 @@ def _run_stage(stack, args, payload, limiter):
     worker = WorkerCli(args.worker, args.sql, args.table, job_path, args.output_root,
                        args.row_key, payload=payload, prepared=replay is not None,
                        stage_tables=args.stage_table, stage_dlq_tables=args.stage_dlq_table,
-                       lance_tables=args.lance_table)
+                       lance_tables=args.lance_table, paimon_tables=args.paimon_table)
     if replay is not None:
         worker.local_executable = _worker_executable(args.worker, directory, payload)
         if args.execution_mode == "local":
@@ -622,12 +642,101 @@ def _run_stage(stack, args, payload, limiter):
     return manifest
 
 
+class _BackfillCli:
+    """Collect successful receipts in the driver until the shared scheduler finishes."""
+
+    def __init__(self, args, directory, payload):
+        self.executable = args.worker
+        self.local_executable = _worker_executable(args.worker, directory, payload)
+        self.job_path = Path(directory) / "backfill-job.json"
+        self.payload = payload
+        self.dataset = args.backfill_dataset
+        self.output_root = args.output_root
+        self.receipts = []
+
+    def plan(self):
+        _invoke(self.local_executable, [
+            "prepare-lance-backfill", "--dataset", self.dataset,
+            "--stage-output-root", self.output_root, "--out", str(self.job_path),
+        ], payload=self.payload)
+        job = json.loads(self.job_path.read_bytes())
+        self.plan_fingerprint = job["plan"]["plan_fingerprint"]
+        self.job_fingerprint = job["job_fingerprint"]
+        return {"pending_splits": [
+            {"split_id": unit["fragment_id"], "attempt_id": 0} for unit in job["units"]
+        ]}
+
+    def receipt_matches(self, receipt, attempt):
+        work_unit = receipt.get("work_unit") if isinstance(receipt, Mapping) else None
+        if not isinstance(work_unit, Mapping) or work_unit.get("fragment_id") != attempt.split_id:
+            return False
+        digest = sha256(self.job_fingerprint.encode("ascii") +
+                        attempt.split_id.to_bytes(4, "big") +
+                        attempt.attempt_id.to_bytes(4, "big")).hexdigest()
+        return (receipt.get("plan_fingerprint") == self.plan_fingerprint
+                and receipt.get("attempt_id") == f"{attempt.attempt_id:08x}-{digest}")
+
+    def commit(self, receipt):
+        self.receipts.append(receipt)
+
+    def finalize(self):
+        return _invoke(self.local_executable, ["finalize-lance-backfill", "--job", str(self.job_path)],
+                       receipt=self.receipts, payload=self.payload)
+
+
+class _LocalBackfillExecutor:
+    """Run bounded subprocesses under the same coordination and retry loop as Ray."""
+
+    def __init__(self, worker, concurrency, timeout):
+        self._worker = worker
+        self._pool = ThreadPoolExecutor(max_workers=concurrency)
+        self._timeout = timeout
+
+    def submit(self, split_id, attempt_id):
+        return self._pool.submit(
+            _invoke_attempt, self._worker.local_executable, self._worker.job_path, split_id,
+            attempt_id, payload=self._worker.payload, timeout=self._timeout, backfill=True,
+        )
+
+    def wait(self, handles, timeout):
+        return wait(handles, timeout=timeout, return_when=FIRST_COMPLETED).done
+
+    def result(self, handle):
+        return handle.result()
+
+    def cancel(self, handle):
+        if not handle.cancel():
+            # _invoke reaps the child before its per-attempt timeout is reported.
+            with suppress(Exception):
+                handle.result()
+
+    def close(self):
+        self._pool.shutdown(cancel_futures=True)
+
+
+def _run_backfill(stack, args, payload):
+    directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="dist-backfill-"))
+    worker = _BackfillCli(args, directory, payload)
+    concurrency = args.concurrency
+    if args.execution_mode == "actor":
+        _, executor, concurrency = _actor_job(stack, worker, args, backfill=True)
+    elif args.execution_mode == "task":
+        executor = RayExecutor(worker, args.timeout, args.ray_address, confirm_stop=True, backfill=True)
+    else:
+        executor = _LocalBackfillExecutor(worker, concurrency, args.timeout)
+        stack.callback(executor.close)
+    return drive(worker, lambda: executor, timeout=args.timeout, concurrency=concurrency,
+                 max_attempts=args.max_attempts, receipt_matches=worker.receipt_matches)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--worker", default="dist-worker", help="Local executable or s3://bucket/key",
     )
-    parser.add_argument("--sql", required=True)
+    work = parser.add_mutually_exclusive_group(required=True)
+    work.add_argument("--sql")
+    work.add_argument("--backfill-dataset", help="Backfill a Lance dataset from --output-root")
     for flag in _TABLE_FLAGS:
         parser.add_argument(flag, action="append", default=[])
     parser.add_argument("--job")
@@ -665,16 +774,25 @@ def main():
                 adaptive_cooldown=args.adaptive_cooldown,
                 adaptive_increase_every=args.adaptive_increase_every,
             )
-            _validate_scheduler(args.execution_mode, args.pool_size, limiter,
-                                replay=args.base_output_root is not None, ray_address=args.ray_address)
-            if args.base_output_root is None:
+            backfill = args.backfill_dataset is not None
+            _validate_scheduler(
+                args.execution_mode, args.pool_size, limiter,
+                allow_local=backfill or args.base_output_root is not None, ray_address=args.ray_address,
+            )
+            if backfill:
+                if (args.job or args.row_key or args.base_output_root or limiter is not None
+                        or any(getattr(args, flag[2:].replace("-", "_")) for flag in _TABLE_FLAGS)):
+                    raise ValueError("--backfill-dataset uses a finalized stage and takes no stage planning options")
+            elif args.base_output_root is None:
                 if not args.job:
                     raise ValueError("--job is required when planning a stage")
-                list(_table_bindings(args.table, args.stage_table, args.stage_dlq_table, args.lance_table))
+                list(_table_bindings(args.table, args.stage_table, args.stage_dlq_table,
+                                     args.lance_table, args.paimon_table))
             else:
                 if not args.row_key or args.batch_size < 1:
                     raise ValueError("Replay requires --row-key and a positive --batch-size")
-                if args.stage_dlq_table or args.lance_table or len(args.table) + len(args.stage_table) > 1:
+                if (args.stage_dlq_table or args.lance_table or args.paimon_table
+                        or len(args.table) + len(args.stage_table) > 1):
                     raise ValueError("Replay accepts one --table or --stage-table source")
                 list(_table_bindings(args.table, args.stage_table, required=False))
             if args.secrets_stdin:
@@ -683,7 +801,8 @@ def main():
                 payload = _read_secrets_file(args.secrets_file)
             else:
                 payload = _inherited_payload()
-            manifest = _run_stage(stack, args, payload, limiter)
+            manifest = (_run_backfill(stack, args, payload) if backfill
+                        else _run_stage(stack, args, payload, limiter))
             if limiter is not None and limiter.observes_attempts:
                 manifest = {**manifest, "rate_limit_stats": limiter.stats}
         except ValueError as error:

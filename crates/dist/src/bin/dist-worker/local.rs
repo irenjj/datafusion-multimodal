@@ -185,6 +185,8 @@ mod tests {
             stage_dlq_tables: vec![],
             #[cfg(feature = "lake")]
             lance_tables: vec![],
+            #[cfg(feature = "lake")]
+            paimon_tables: vec![],
             sink: SinkOptions::default(),
             output_root: Some(output.to_str().unwrap().into()),
         })

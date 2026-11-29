@@ -2,15 +2,13 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::{BTreeMap, HashMap};
-use std::error::Error;
-use std::fmt::Write;
-use std::path::Path as FsPath;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{RecordBatchReader, UInt64Array};
 use datafusion::arrow::compute::{concat_batches, take_record_batch};
-use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::row::{RowConverter, SortField};
 use datafusion::catalog::TableProvider;
@@ -28,8 +26,8 @@ use datafusion::parquet::arrow::arrow_reader::{
 use datafusion::physical_plan::{ExecutionPlan, stream::RecordBatchStreamAdapter};
 use datafusion::prelude::SessionContext;
 use datafusion_lake::backfill::{
-    BackfillPlan, BackfillRuntime, BackfillTarget, bridge_backfill_stage,
-    finalize_backfill, prepare_backfill, write_backfill_unit,
+    BackfillPlan, BackfillReceipt, BackfillRuntime, BackfillTarget, BackfillWorkUnit,
+    bridge_backfill_stage, finalize_backfill, prepare_backfill, write_backfill_unit,
 };
 use datafusion_lake::dist::{LAKE_SCAN_PROTOCOL_NAME, LAKE_SCAN_PROTOCOL_VERSION};
 use datafusion_lake::{
@@ -40,19 +38,186 @@ use datafusion_proto::protobuf::{
     physical_plan_node::PhysicalPlanType,
 };
 use futures::{TryStreamExt, stream};
-use object_store::{Error as StoreError, ObjectStore, ObjectStoreExt, path::Path};
+use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use prost::Message;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
-use super::{LakeScanPayload, lake_config};
+use super::{LakeScanPayload, lake_config, storage_error::storage_error};
 use crate::StagePlan;
 use crate::codec::VersionedExtensionNode;
-use crate::fingerprint::split_fingerprint;
+use crate::fingerprint::{encode_schema, split_fingerprint};
 use crate::manifest_table::{PublishedStage, check_local_file, load_manifest};
 use crate::plan::decode_lake_split;
-use crate::sink::{BackfillOrder, SplitCheckpoint, stage_path};
+use crate::sink::{BackfillOrder, DATA_FILE, attempt_path, is_sha256, stage_path};
+
+const JOB_SCHEMA: &str = "df-lance-backfill-job-v1";
+const READ_WINNER: &str = "Read Lance backfill winner";
+
+/// Credential-free description of a prepared Lance backfill.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LanceBackfillJob {
+    schema: String,
+    job_fingerprint: String,
+    generation: Uuid,
+    plan: BackfillPlan,
+    units: Vec<BackfillWorkUnit>,
+    winners: Vec<Winner>,
+    order: BackfillOrder,
+    input_schema: Vec<u8>,
+    stage_store: String,
+    stage_root: String,
+    local_root: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Winner {
+    fragment_id: u32,
+    split_id: u64,
+    winning_attempt_id: u32,
+    data_rel_path: String,
+    data_bytes: u64,
+    data_sha256: String,
+    output_rows: u64,
+    lake_split: Vec<u8>,
+}
+
+impl LanceBackfillJob {
+    /// Credential-free URI of the target dataset.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn dataset_uri(&self) -> &str {
+        self.plan.dataset_uri()
+    }
+
+    /// Object store URL for the published stage.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn stage_store(&self) -> &str {
+        &self.stage_store
+    }
+
+    /// Physical work inventory for scheduling.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn units(&self) -> &[BackfillWorkUnit] {
+        &self.units
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.schema != JOB_SCHEMA {
+            return plan_err!("Unsupported Lance backfill job schema");
+        }
+        if self.job_fingerprint != self.fingerprint()? {
+            return plan_err!(
+                "Lance backfill job fingerprint does not match its payload"
+            );
+        }
+        validate_stage_store(&ObjectStoreUrl::parse(self.stage_store())?)?;
+        Path::parse(&self.stage_root)?;
+        if self
+            .local_root
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return plan_err!("The local Lance backfill stage root must be absolute");
+        }
+        if !self
+            .winners
+            .iter()
+            .map(|winner| winner.fragment_id)
+            .eq(self.units().iter().map(|unit| unit.fragment_id))
+            || !self
+                .units()
+                .windows(2)
+                .all(|pair| pair[0].fragment_id < pair[1].fragment_id)
+        {
+            return plan_err!(
+                "Lance backfill job requires one ordered winner per fragment"
+            );
+        }
+        for winner in &self.winners {
+            if winner.data_rel_path
+                != attempt_path(winner.split_id, winner.winning_attempt_id, DATA_FILE)
+                || winner.data_bytes == 0
+                || !is_sha256(&winner.data_sha256)
+            {
+                return plan_err!("Invalid winner checkpoint in Lance backfill job");
+            }
+        }
+        Ok(())
+    }
+
+    fn attempt_id(&self, fragment: u32, attempt: u32) -> String {
+        let digest = Sha256::new()
+            .chain_update(self.job_fingerprint.as_bytes())
+            .chain_update(fragment.to_be_bytes())
+            .chain_update(attempt.to_be_bytes())
+            .finalize();
+        format!("{attempt:08x}-{}", hex::encode(digest))
+    }
+
+    fn bridge<'a, File, Read>(
+        &'a self,
+        mut select_file: impl FnMut(&'a Winner) -> File,
+        open: impl FnMut(File) -> Read,
+    ) -> Result<Vec<(BackfillWorkUnit, SendableRecordBatchStream)>>
+    where
+        Read: Future<Output = Result<SendableRecordBatchStream>> + Send + 'static,
+    {
+        let work = bridge_backfill_stage(
+            &self.plan,
+            self.winners
+                .iter()
+                .map(|winner| (winner.split_id, winner.lake_split.as_slice())),
+            self.winners
+                .iter()
+                .map(|winner| (winner.split_id, select_file(winner))),
+            open,
+        )?;
+        if !work.iter().map(|(unit, _)| unit).eq(self.units()) {
+            return plan_err!(
+                "Lance backfill job work units do not match the planned fragments"
+            );
+        }
+        Ok(work)
+    }
+
+    fn fingerprint(&self) -> Result<String> {
+        // The Lake plan already fingerprints its payload. Use its stable identifier
+        // here, avoiding re-encoding Arrow IPC metadata while hashing the job.
+        let mut value = serde_json::to_value((
+            &self.schema,
+            self.generation,
+            &self.plan.plan_fingerprint,
+            &self.units,
+            &self.winners,
+            &self.order,
+            &self.input_schema,
+            &self.stage_store,
+            &self.stage_root,
+            &self.local_root,
+        ))
+        .map_err(|_| {
+            plan_datafusion_err!("Cannot encode Lance backfill job inventory")
+        })?;
+        value.sort_all_objects();
+        let bytes = serde_json::to_vec(&value).map_err(|_| {
+            plan_datafusion_err!("Cannot encode Lance backfill job inventory")
+        })?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+}
 
 pub(crate) fn backfill_order(
     stage: &StagePlan,
@@ -165,112 +330,322 @@ pub async fn backfill_lance(
     dataset: &str,
     stores: &LakeObjectStores,
 ) -> Result<u64> {
+    let (job, first_reader) =
+        prepare_job(ctx, stage_store, output_root, dataset, stores).await?;
+    let work = backfill_work(ctx, &job, stores, None, Some(first_reader)).await?;
+    let mut receipts = Vec::with_capacity(work.len());
+    for (unit, batches) in work {
+        receipts.push(write_unit(&job, &unit, 0, batches, stores).await?);
+    }
+    finalize_lance_backfill(&job, &receipts, stores).await
+}
+
+/// Validate a finalized stage and prepare its snapshot-bound backfill job.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub async fn prepare_lance_backfill(
+    ctx: &SessionContext,
+    stage_store: ObjectStoreUrl,
+    output_root: &Path,
+    dataset: &str,
+    stores: &LakeObjectStores,
+) -> Result<LanceBackfillJob> {
+    let (job, _) = prepare_job(ctx, stage_store, output_root, dataset, stores).await?;
+    Ok(job)
+}
+
+async fn prepare_job(
+    ctx: &SessionContext,
+    stage_store: ObjectStoreUrl,
+    output_root: &Path,
+    dataset: &str,
+    stores: &LakeObjectStores,
+) -> Result<(LanceBackfillJob, ParquetRecordBatchReader)> {
+    validate_stage_store(&stage_store)?;
     let store = ctx.runtime_env().object_store(&stage_store)?;
-    let stage = Arc::new(load_manifest(store.as_ref(), output_root).await?);
-    let dataset = dataset_url(dataset)?;
+    let dataset = dataset_url(dataset, "Lance backfill")?;
+    let stage = load_manifest(store.as_ref(), output_root)
+        .await
+        .map_err(|error| {
+            storage_error(
+                stage_store.as_ref(),
+                "Read Lance backfill stage manifest",
+                error,
+            )
+        })?;
     let (version, order, winners) = lance_winners(&stage, &dataset)?;
-    let first = winners
-        .values()
-        .next()
-        .expect("validated nonempty manifest")
-        .checkpoint;
-    let first_reader = winner_reader(store.as_ref(), &stage, first).await?;
+    let first = winners.first().expect("validated nonempty manifest");
+    let first_reader = winner_reader(
+        store.as_ref(),
+        &stage.stage_root,
+        stage.local_root.as_deref(),
+        first,
+    )
+    .await
+    .map_err(|error| storage_error(stage_store.as_ref(), READ_WINNER, error))?;
     let input_schema = first_reader.schema();
-    let mut first_reader = Some(first_reader);
-    let key = match &order {
-        BackfillOrder::Key { source, output } => {
-            Some((source.as_str(), input_schema.index_of(output)?))
-        }
-        _ => None,
-    };
-    let columns: Vec<_> = (0..input_schema.fields().len())
-        .filter(|&index| key.is_none_or(|(_, key_index)| index != key_index))
-        .collect();
-    let new_schema = Arc::new(input_schema.project(&columns)?);
-    let runtime = BackfillRuntime::from(stores);
-    let (plan, _) = prepare_backfill(
+    let (_, columns) = projection(&order, &input_schema)?;
+    let new_schema = input_schema.project(&columns)?;
+    let (plan, units) = prepare_backfill(
         BackfillTarget::Lance(dataset.as_str()),
         &new_schema,
-        runtime,
+        BackfillRuntime::from(stores),
     )
     .await
     .map_err(|error| storage_error(&dataset, "Prepare Lance backfill", error))?;
     if plan.dataset_version() != version {
         return plan_err!("Lance backfill source snapshot is stale");
     }
-    let alignment = match key {
-        Some((source, key_index)) => Some(Arc::new(
-            KeyAlignment::open(ctx, &plan, stores, source, key_index).await?,
-        )),
-        None => None,
+    let mut job = LanceBackfillJob {
+        schema: JOB_SCHEMA.into(),
+        job_fingerprint: String::new(),
+        generation: Uuid::new_v4(),
+        plan,
+        units,
+        winners,
+        order,
+        input_schema: encode_schema(WireSchema::try_from(input_schema.as_ref())?),
+        stage_store: stage_store.to_string(),
+        stage_root: stage.stage_root.to_string(),
+        local_root: stage.local_root,
     };
-
-    let columns = Arc::new(columns);
-    let work = bridge_backfill_stage(
-        &plan,
-        winners
-            .values()
-            .map(|winner| (winner.checkpoint.split_id, winner.lake_file.as_slice())),
-        winners.iter().map(|(&fragment, winner)| {
-            (
-                winner.checkpoint.split_id,
-                (fragment, winner.checkpoint.clone()),
-            )
-        }),
-        |(fragment, split)| {
-            let cached = if split.split_id == first.split_id {
-                first_reader.take()
-            } else {
-                None
-            };
-            let store = Arc::clone(&store);
-            let stage = Arc::clone(&stage);
-            let input_schema = Arc::clone(&input_schema);
-            let new_schema = Arc::clone(&new_schema);
-            let columns = Arc::clone(&columns);
-            let alignment = alignment.clone();
-            async move {
-                let reader = match cached {
-                    Some(reader) => reader,
-                    None => winner_reader(store.as_ref(), &stage, &split).await?,
-                };
-                if reader.schema() != input_schema {
-                    return exec_err!(
-                        "Lance backfill winner schemas differ across splits"
-                    );
-                }
-                if let Some(alignment) = alignment {
-                    let rows = reader.collect::<std::result::Result<Vec<_>, _>>()?;
-                    let rows = concat_batches(&input_schema, &rows)?;
-                    let rows =
-                        alignment.align(fragment, rows).await?.project(&columns)?;
-                    Ok(batch_stream(new_schema, stream::iter([Ok(rows)])))
-                } else {
-                    let rows = reader.map(move |batch| Ok(batch?.project(&columns)?));
-                    Ok(batch_stream(new_schema, stream::iter(rows)))
-                }
-            }
-        },
+    job.job_fingerprint = job.fingerprint()?;
+    job.bridge(
+        |_| (),
+        |_| async { unreachable!("prepare never polls a winner") },
     )?;
-    let attempt = Uuid::new_v4().to_string();
-    let mut receipts = Vec::with_capacity(work.len());
-    for (unit, batches) in work {
-        receipts.push(
-            write_backfill_unit(&plan, &unit, &attempt, batches, runtime)
+    Ok((job, first_reader))
+}
+
+fn projection(
+    order: &BackfillOrder,
+    schema: &Schema,
+) -> Result<(Option<usize>, Vec<usize>)> {
+    let key = match order {
+        BackfillOrder::Position => None,
+        BackfillOrder::Key { output, .. } => Some(schema.index_of(output)?),
+        BackfillOrder::RequiresKey => {
+            return plan_err!("Invalid Lance backfill alignment mode");
+        }
+    };
+    let columns = (0..schema.fields().len())
+        .filter(|&index| Some(index) != key)
+        .collect();
+    Ok((key, columns))
+}
+
+/// Write the immutable column file for one fragment and scheduler attempt.
+///
+/// This operation cannot advance the dataset version. Use a fresh attempt
+/// number when retrying a fragment of a prepared job.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub async fn write_lance_backfill_unit(
+    ctx: &SessionContext,
+    job: &LanceBackfillJob,
+    fragment: u32,
+    attempt: u32,
+    stores: &LakeObjectStores,
+) -> Result<BackfillReceipt> {
+    job.validate()?;
+    if job
+        .units()
+        .binary_search_by_key(&fragment, |unit| unit.fragment_id)
+        .is_err()
+    {
+        return plan_err!("Unknown Lance backfill fragment {fragment}");
+    }
+    let (unit, batches) = backfill_work(ctx, job, stores, Some(fragment), None)
+        .await?
+        .into_iter()
+        .find(|(unit, _)| unit.fragment_id == fragment)
+        .ok_or_else(|| {
+            plan_datafusion_err!("Unknown Lance backfill fragment {fragment}")
+        })?;
+    write_unit(job, &unit, attempt, batches, stores).await
+}
+
+async fn backfill_work(
+    ctx: &SessionContext,
+    job: &LanceBackfillJob,
+    stores: &LakeObjectStores,
+    assigned: Option<u32>,
+    mut first_reader: Option<ParquetRecordBatchReader>,
+) -> Result<Vec<(BackfillWorkUnit, SendableRecordBatchStream)>> {
+    let dataset = dataset_url(job.dataset_uri(), "Lance backfill")?;
+    let input_schema = WireSchema::decode(job.input_schema.as_slice())
+        .map_err(|_| plan_datafusion_err!("Invalid Lance backfill winner schema"))?;
+    let input_schema = Arc::new(Schema::try_from(&input_schema)?);
+    let (key_index, columns) = projection(&job.order, &input_schema)?;
+    let new_schema = Arc::new(input_schema.project(&columns)?);
+    let stage_store = ObjectStoreUrl::parse(job.stage_store())?;
+    let store = ctx.runtime_env().object_store(&stage_store)?;
+    let stage_root = Path::parse(&job.stage_root)?;
+    let alignment = match (&job.order, key_index) {
+        (BackfillOrder::Key { source, .. }, Some(index)) => Some(Arc::new(
+            KeyAlignment::open(ctx, &job.plan, stores, source, index)
                 .await
                 .map_err(|error| {
-                    storage_error(
-                        &dataset,
-                        &format!(
-                            "Write Lance backfill fragment {} with copy-if-not-exists",
-                            unit.fragment_id
-                        ),
-                        error,
-                    )
+                    storage_error(&dataset, "Open Lance backfill key scan", error)
                 })?,
+        )),
+        _ => None,
+    };
+    let first_id = job.winners.first().map(|winner| winner.fragment_id);
+    let columns = Arc::new(columns);
+    // Lake checks the complete metadata inventory. In a fragment worker, only
+    // the assigned stream owns a future capable of reading a winner.
+    job.bridge(
+        |winner| {
+            assigned
+                .is_none_or(|id| id == winner.fragment_id)
+                .then_some(winner)
+        },
+        |selected| {
+            let open = selected.map(|winner| {
+                let cached = if first_id == Some(winner.fragment_id) {
+                    first_reader.take()
+                } else {
+                    None
+                };
+                let winner = winner.clone();
+                let store = Arc::clone(&store);
+                let stage_root = stage_root.clone();
+                let local_root = job.local_root.clone();
+                let input_schema = Arc::clone(&input_schema);
+                let new_schema = Arc::clone(&new_schema);
+                let columns = Arc::clone(&columns);
+                let alignment = alignment.clone();
+                async move {
+                    let reader = match cached {
+                        Some(reader) => reader,
+                        None => winner_reader(
+                            store.as_ref(),
+                            &stage_root,
+                            local_root.as_deref(),
+                            &winner,
+                        )
+                        .await
+                        .map_err(|error| error.context(READ_WINNER))?,
+                    };
+                    if reader.schema() != input_schema {
+                        return exec_err!(
+                            "Lance backfill winner schemas differ across splits"
+                        );
+                    }
+                    if let Some(alignment) = alignment {
+                        let rows = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+                        let rows = concat_batches(&input_schema, &rows)?;
+                        let rows = alignment
+                            .align(winner.fragment_id, rows)
+                            .await?
+                            .project(&columns)?;
+                        Ok(batch_stream(new_schema, stream::iter([Ok(rows)])))
+                    } else {
+                        let rows = reader.map(move |batch| Ok(batch?.project(&columns)?));
+                        Ok(batch_stream(new_schema, stream::iter(rows)))
+                    }
+                }
+            });
+            async move {
+                open.ok_or_else(|| {
+                    exec_datafusion_err!(
+                        "Backfill worker tried to read an unassigned winner"
+                    )
+                })?
+                .await
+            }
+        },
+    )
+}
+
+async fn write_unit(
+    job: &LanceBackfillJob,
+    unit: &BackfillWorkUnit,
+    attempt: u32,
+    batches: SendableRecordBatchStream,
+    stores: &LakeObjectStores,
+) -> Result<BackfillReceipt> {
+    let dataset = dataset_url(job.dataset_uri(), "Lance backfill")?;
+    let stage_store = ObjectStoreUrl::parse(job.stage_store())?;
+    let fragment = unit.fragment_id;
+    write_backfill_unit(
+        &job.plan,
+        unit,
+        &job.attempt_id(fragment, attempt),
+        batches,
+        BackfillRuntime::from(stores),
+    )
+    .await
+    .map_err(|error| match error {
+        DataFusionError::Context(context, source) if context == READ_WINNER => {
+            storage_error(stage_store.as_ref(), READ_WINNER, *source)
+        }
+        error => storage_error(
+            &dataset,
+            &format!("Write Lance backfill fragment {fragment} with copy-if-not-exists"),
+            error,
+        ),
+    })
+}
+
+/// Publish the new dataset version from exactly one receipt per fragment.
+///
+/// # Public Only for Internal Use:
+///
+/// This is not a public API and is for internal use only; see [API policy] for details.
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub async fn finalize_lance_backfill(
+    job: &LanceBackfillJob,
+    receipts: &[BackfillReceipt],
+    stores: &LakeObjectStores,
+) -> Result<u64> {
+    job.validate()?;
+    if receipts.len() != job.units().len() {
+        return plan_err!(
+            "Expected {} backfill receipts, received {}",
+            job.units().len(),
+            receipts.len()
         );
     }
-    finalize_backfill(&plan, &receipts, runtime)
+    let mut fragments = BTreeSet::new();
+    for receipt in receipts {
+        let fragment = receipt.work_unit.fragment_id;
+        if job
+            .units()
+            .binary_search_by_key(&fragment, |unit| unit.fragment_id)
+            .ok()
+            .is_none_or(|index| job.units()[index] != receipt.work_unit)
+        {
+            return plan_err!("Backfill receipt work unit does not match the job");
+        }
+        if !fragments.insert(fragment) {
+            return plan_err!("Duplicate backfill receipt for Lance fragment {fragment}");
+        }
+        let valid_attempt = receipt
+            .attempt_id
+            .split_once('-')
+            .and_then(|(attempt, _)| u32::from_str_radix(attempt, 16).ok())
+            .is_some_and(|attempt| {
+                receipt.attempt_id == job.attempt_id(fragment, attempt)
+            });
+        if receipt.plan_fingerprint != job.plan.plan_fingerprint || !valid_attempt {
+            return plan_err!(
+                "Backfill receipt does not belong to the Lance backfill job"
+            );
+        }
+    }
+    let dataset = dataset_url(job.dataset_uri(), "Lance backfill")?;
+    finalize_backfill(&job.plan, receipts, BackfillRuntime::from(stores))
         .await
         .map_err(|error| {
             storage_error(
@@ -288,15 +663,10 @@ fn batch_stream(
     Box::pin(RecordBatchStreamAdapter::new(schema, batches))
 }
 
-struct LanceWinner<'a> {
-    checkpoint: &'a SplitCheckpoint,
-    lake_file: Vec<u8>,
-}
-
-fn lance_winners<'a>(
-    stage: &'a PublishedStage,
+fn lance_winners(
+    stage: &PublishedStage,
     target: &Url,
-) -> Result<(u64, BackfillOrder, BTreeMap<u32, LanceWinner<'a>>)> {
+) -> Result<(u64, BackfillOrder, Vec<Winner>)> {
     let mut baseline = None;
     let mut winners = BTreeMap::new();
     for split in &stage.manifest.splits {
@@ -325,7 +695,7 @@ fn lance_winners<'a>(
                 "Paimon backfill requires atomic schema-and-snapshot publication"
             );
         };
-        if &dataset_url(&dataset_uri)? != target {
+        if &dataset_url(&dataset_uri, "Lance backfill")? != target {
             return plan_err!(
                 "Lance backfill target differs from the stage source dataset"
             );
@@ -344,9 +714,15 @@ fn lance_winners<'a>(
         if winners
             .insert(
                 fragment_id,
-                LanceWinner {
-                    checkpoint: split,
-                    lake_file,
+                Winner {
+                    fragment_id,
+                    split_id: split.split_id,
+                    winning_attempt_id: split.winning_attempt_id,
+                    data_rel_path: split.files.data_rel_path.clone(),
+                    data_bytes: split.files.data_bytes,
+                    data_sha256: split.files.data_sha256.clone(),
+                    output_rows: split.files.output_rows,
+                    lake_split: lake_file,
                 },
             )
             .is_some()
@@ -363,23 +739,31 @@ fn lance_winners<'a>(
             "Lance backfill requires all visible rows and an unchanged source --row-key for this stage"
         );
     }
-    Ok((version, order.clone(), winners))
+    Ok((version, order.clone(), winners.into_values().collect()))
 }
 
-fn dataset_url(uri: &str) -> Result<Url> {
+fn validate_stage_store(stage_store: &ObjectStoreUrl) -> Result<()> {
+    let url: &Url = stage_store.as_ref();
+    if !url.username().is_empty() || url.password().is_some() {
+        return plan_err!("Lance backfill requires a credential-free stage store URL");
+    }
+    Ok(())
+}
+
+pub(super) fn dataset_url(uri: &str, operation: &str) -> Result<Url> {
     let parsed = if FsPath::new(uri).is_absolute() {
         Url::from_file_path(uri).ok()
     } else {
         Url::parse(uri).ok()
     };
     let mut url = parsed
-        .ok_or_else(|| plan_datafusion_err!("Lance backfill requires a dataset URI"))?;
+        .ok_or_else(|| plan_datafusion_err!("{operation} requires a dataset URI"))?;
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        return plan_err!("Lance backfill requires a credential-free dataset URI");
+        return plan_err!("{operation} requires a credential-free dataset URI");
     }
     url.path_segments_mut()
         .map_err(|()| plan_datafusion_err!("Invalid Lance dataset URI"))?
@@ -389,23 +773,24 @@ fn dataset_url(uri: &str) -> Result<Url> {
 
 async fn winner_reader(
     store: &dyn ObjectStore,
-    stage: &PublishedStage,
-    split: &SplitCheckpoint,
+    stage_root: &Path,
+    local_root: Option<&FsPath>,
+    winner: &Winner,
 ) -> Result<ParquetRecordBatchReader> {
-    let relative = &split.files.data_rel_path;
-    if let Some(root) = &stage.local_root {
+    let relative = &winner.data_rel_path;
+    if let Some(root) = local_root {
         check_local_file(&root.join(relative)).await?;
     }
-    let path = stage_path(&stage.stage_root, relative);
+    let path = stage_path(stage_root, relative);
     let bytes = store.get(&path).await?.bytes().await?;
-    if bytes.len() as u64 != split.files.data_bytes
-        || hex::encode(Sha256::digest(&bytes)) != split.files.data_sha256
+    if bytes.len() as u64 != winner.data_bytes
+        || hex::encode(Sha256::digest(&bytes)) != winner.data_sha256
     {
         return exec_err!("Lance backfill winner size or checksum differs at {path}");
     }
     let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
     if u64::try_from(reader.metadata().file_metadata().num_rows()).ok()
-        != Some(split.files.output_rows)
+        != Some(winner.output_rows)
     {
         return exec_err!("Lance backfill winner row count differs at {path}");
     }
@@ -524,251 +909,5 @@ impl KeyAlignment {
             indices[offset] = row as u64;
         }
         Ok(take_record_batch(&rows, &UInt64Array::from(indices))?)
-    }
-}
-
-fn storage_error(uri: &Url, operation: &str, error: DataFusionError) -> DataFusionError {
-    if uri.scheme() != "s3" {
-        return error;
-    }
-    let mut location =
-        format!("s3://{}{}", uri.host_str().unwrap_or_default(), uri.path());
-    let sources = || std::iter::successors(error.source(), |&source| source.source());
-    let Some(store_error) =
-        sources().find_map(|source| source.downcast_ref::<StoreError>())
-    else {
-        let reason = if sources().any(|source| {
-            source.is::<std::io::Error>()
-                || matches!(
-                    source.downcast_ref::<lance::Error>(),
-                    Some(lance::Error::IO { .. })
-                )
-        }) {
-            "IoError"
-        } else {
-            match error.find_root() {
-                DataFusionError::External(_) => "External",
-                DataFusionError::Plan(_) => "Plan",
-                DataFusionError::Execution(_) => "Execution",
-                DataFusionError::NotImplemented(_) => "NotImplemented",
-                DataFusionError::ArrowError(..) => "ArrowError",
-                DataFusionError::ParquetError(_) => "ParquetError",
-                _ => "DataFusionError",
-            }
-        };
-        return exec_datafusion_err!("{operation} at {location}: {reason}");
-    };
-
-    let (variant, path) = store_error_variant(store_error);
-    if let Some(path) = path.and_then(|path| relative_object_path(uri, path)) {
-        location.truncate(location.trim_end_matches('/').len());
-        write!(location, "/{path}").unwrap();
-    }
-    let mut reason = variant.to_owned();
-    if let Some(source) =
-        std::iter::successors(store_error.source(), |&source| source.source()).last()
-    {
-        #[cfg(feature = "s3")]
-        if let Some(error) =
-            source.downcast_ref::<crate::s3_create_copy::CreateCopyError>()
-        {
-            return exec_datafusion_err!("{operation} at {location}: {variant}, {error}");
-        }
-        // The S3 HTTP response error type is private. Only emit validated fields
-        // from its Display since request URLs and gateway responses can echo secrets.
-        let display = source.to_string();
-        if let Some((status, code)) = s3_response_fields(&display) {
-            if let Some(status) = status {
-                write!(reason, ", HTTP {status}").unwrap();
-            }
-            if let Some(code) = code {
-                write!(reason, ", S3 code {code}").unwrap();
-            }
-        }
-    }
-    exec_datafusion_err!("{operation} at {location}: {reason}")
-}
-
-fn store_error_variant(error: &StoreError) -> (&'static str, Option<&str>) {
-    match error {
-        StoreError::Generic { .. } => ("Generic", None),
-        StoreError::NotFound { path, .. } => ("NotFound", Some(path)),
-        StoreError::InvalidPath { .. } => ("InvalidPath", None),
-        StoreError::JoinError { .. } => ("JoinError", None),
-        StoreError::NotSupported { .. } => ("NotSupported", None),
-        StoreError::NotImplemented { .. } => ("NotImplemented", None),
-        StoreError::AlreadyExists { path, .. } => ("AlreadyExists", Some(path)),
-        StoreError::Precondition { path, .. } => ("Precondition", Some(path)),
-        StoreError::NotModified { path, .. } => ("NotModified", Some(path)),
-        StoreError::PermissionDenied { path, .. } => {
-            ("PermissionDenied (access denied)", Some(path))
-        }
-        StoreError::Unauthenticated { path, .. } => ("Unauthenticated", Some(path)),
-        StoreError::UnknownConfigurationKey { .. } => ("UnknownConfigurationKey", None),
-        _ => ("ObjectStoreError", None),
-    }
-}
-
-fn relative_object_path(uri: &Url, path: &str) -> Option<String> {
-    let root = Path::from_url_path(uri.path()).ok()?;
-    let path = Path::parse(path).ok()?;
-    let suffix = path.prefix_match(&root)?;
-    let mut relative = Vec::new();
-    for segment in suffix {
-        let segment = segment.as_ref();
-        if !segment.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')
-        }) {
-            return None;
-        }
-        relative.push(segment.to_owned());
-    }
-    (!relative.is_empty()).then(|| relative.join("/"))
-}
-
-fn s3_response_fields(display: &str) -> Option<(Option<u16>, Option<&str>)> {
-    let response = match display.strip_prefix("Error performing ") {
-        Some(request) => request.split_once(" - ")?.1,
-        None => display,
-    };
-    let (status, body) = if let Some(response) =
-        response.strip_prefix("Server returned non-2xx status code: ")
-    {
-        let (status, body) = response.split_once(": ")?;
-        let status = status.split(' ').next()?;
-        if status.len() != 3 || !status.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        let status = status
-            .parse::<u16>()
-            .ok()
-            .filter(|status| (100..=599).contains(status))?;
-        (Some(status), body)
-    } else {
-        (
-            None,
-            response.strip_prefix("Server returned error response: ")?,
-        )
-    };
-    let code = body
-        .split_once("<Code>")
-        .and_then(|(_, body)| body.split_once("</Code>"))
-        .map(|(code, _)| code)
-        .filter(|code| {
-            (1..=64).contains(&code.len())
-                && code.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        });
-    Some((status, code))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const TEST_DATASET_URI: &str = "s3://fixture/source%20data.lance";
-    const COPY_FRAGMENT: &str = "Write Lance backfill fragment 3 with copy-if-not-exists";
-    const GATEWAY_ECHO: &str = "http://10.1.2.3:9000/fixture/source?uploadId=abc&X-Amz-Signature=deadbeef&X-Amz-Security-Token=fake-token Authorization: Credential=fake-key Signature=fake-signature";
-
-    #[test]
-    fn s3_copy_failure_retains_only_status_and_validated_error_code() {
-        let uri = Url::parse(TEST_DATASET_URI).unwrap();
-        let error = DataFusionError::External(Box::new(object_store::Error::Generic {
-            store: "S3",
-            source: format!(
-                "Error performing PUT {GATEWAY_ECHO} - Server returned non-2xx status code: 411 Length Required: <Error><Code>MissingContentLength</Code><Message>private gateway body {GATEWAY_ECHO}</Message></Error>"
-            )
-            .into(),
-        }))
-        .context(GATEWAY_ECHO);
-        let message = storage_error(&uri, COPY_FRAGMENT, error).to_string();
-        for expected in [
-            COPY_FRAGMENT,
-            TEST_DATASET_URI,
-            "Generic",
-            "HTTP 411",
-            "MissingContentLength",
-        ] {
-            assert!(message.contains(expected), "{message}");
-        }
-        for excluded in [
-            "10.1.2.3",
-            "9000",
-            "uploadId",
-            "deadbeef",
-            "Signature=",
-            "Credential=",
-            "fake-key",
-            "fake-signature",
-            "X-Amz-Security-Token",
-            "fake-token",
-            "Authorization",
-            "private gateway body",
-        ] {
-            assert!(!message.contains(excluded), "{message}");
-        }
-    }
-
-    #[test]
-    fn s3_copy_failure_rejects_invalid_status_and_error_codes() {
-        let uri = Url::parse(TEST_DATASET_URI).unwrap();
-        for (status, code) in [
-            ("4110", "OversizedStatus".to_owned()),
-            ("411 Length Required", "Invalid-Code".to_owned()),
-            ("411 Length Required", "a".repeat(65)),
-            ("411 Length Required", "Bad.Code".to_owned()),
-        ] {
-            let error = DataFusionError::ObjectStore(Box::new(object_store::Error::Generic {
-                store: "S3",
-                source: format!(
-                    "Server returned non-2xx status code: {status}: <Error><Code>{code}</Code><Message>{GATEWAY_ECHO}</Message></Error>"
-                )
-                .into(),
-            }));
-            let message = storage_error(&uri, COPY_FRAGMENT, error).to_string();
-            assert!(message.contains("Generic"), "{message}");
-            assert_eq!(
-                message.contains("HTTP 411"),
-                status.starts_with("411 "),
-                "{message}"
-            );
-            assert!(!message.contains(&code), "{message}");
-            assert!(!message.contains("10.1.2.3"), "{message}");
-        }
-    }
-
-    #[test]
-    fn s3_lance_io_failure_retains_category_without_gateway_details() {
-        let uri = Url::parse(TEST_DATASET_URI).unwrap();
-        let lance = lance::Error::io_source(std::io::Error::other(GATEWAY_ECHO).into());
-        let error = DataFusionError::External(Box::new(lance)).context(GATEWAY_ECHO);
-        let message = storage_error(&uri, COPY_FRAGMENT, error).to_string();
-        assert!(message.contains(COPY_FRAGMENT), "{message}");
-        assert!(message.contains(TEST_DATASET_URI), "{message}");
-        assert!(message.contains("IoError"), "{message}");
-        assert!(!message.contains("10.1.2.3"), "{message}");
-        assert!(!message.contains("fake-key"), "{message}");
-    }
-
-    #[test]
-    fn s3_publication_failure_reports_operation_and_path_without_gateway_body() {
-        let uri = Url::parse("s3://fixture/source%20data.lance").unwrap();
-        let error =
-            DataFusionError::External(Box::new(object_store::Error::PermissionDenied {
-                path: "source data.lance/data/columns.lance".into(),
-                source: "gateway echoed fixture-credential".into(),
-            }))
-            .context("CopyMode::Create failed");
-        let error =
-            storage_error(&uri, "Write fragment 3 with copy-if-not-exists", error);
-        let message = error.to_string();
-        assert!(
-            message.contains("Write fragment 3 with copy-if-not-exists"),
-            "{message}"
-        );
-        assert!(message.contains(uri.as_str()), "{message}");
-        assert!(message.contains("/data/columns.lance"), "{message}");
-        assert!(message.contains("PermissionDenied"), "{message}");
-        assert!(message.contains("access denied"), "{message}");
-        assert!(!message.contains("fixture-credential"));
     }
 }

@@ -60,6 +60,80 @@ class S3Error(Exception):
         self.response = {"Error": {"Code": code}}
 
 
+class LanceSdkTests(unittest.TestCase):
+    def test_backfill_dispatches_all_modes_and_sends_secrets_over_stdin(self):
+        for mode in ("local", "actor", "task"):
+            with self.subTest(mode=mode), patch("stage_sdk.subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess([], 0, '{"dataset_version": 3}', "")
+                result = stage_sdk.backfill_lance(
+                    "/source.lance", "/stage", execution_mode=mode,
+                    secrets={"AWS_SECRET_ACCESS_KEY": "fake-secret"},
+                )
+                self.assertEqual(result, 3)
+                command = run.call_args.args[0]
+                self.assertIn(f"--execution-mode={mode}", command)
+                self.assertIn("--secrets-stdin", command)
+                self.assertNotIn("fake-secret", " ".join(command))
+                self.assertEqual(json.loads(run.call_args.kwargs["input"]),
+                                 {"AWS_SECRET_ACCESS_KEY": "fake-secret"})
+
+    def test_backfill_reads_secrets_file_via_stdin_and_checks_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp, patch("stage_sdk.subprocess.run") as run:
+            path = Path(tmp) / "worker.json"
+            path.write_text('{"AWS_SESSION_TOKEN":"fixture-token"}')
+            path.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "permissions 0600"):
+                stage_sdk.backfill_lance("/source.lance", "/stage", secrets_file=path)
+            run.assert_not_called()
+            path.chmod(0o600)
+            run.return_value = subprocess.CompletedProcess([], 0, '{"dataset_version": 3}', "")
+            self.assertEqual(stage_sdk.backfill_lance("/source.lance", "/stage", secrets_file=path), 3)
+            self.assertTrue(all(str(path) not in arg for arg in run.call_args.args[0]))
+            self.assertEqual(json.loads(run.call_args.kwargs["input"]),
+                             {"AWS_SESSION_TOKEN": "fixture-token"})
+
+    def test_backfill_validates_scheduler_options_and_redacts_failures(self):
+        for options in (
+            {"execution_mode": "invalid"}, {"execution_mode": "task", "pool_size": 2},
+            {"execution_mode": "local", "ray_address": "auto"},
+            {"execution_mode": "local", "timeout": 0}, {"concurrency": 0}, {"max_attempts": 0},
+            {"secrets": {}, "secrets_file": "unused"},
+        ):
+            with self.subTest(options=options), patch("stage_sdk.subprocess.run") as run:
+                with self.assertRaises(ValueError):
+                    stage_sdk.backfill_lance("/source.lance", "/stage", **options)
+                run.assert_not_called()
+        with patch("stage_sdk.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, "", "gateway echoed fake-secret")
+            with self.assertRaisesRegex(RuntimeError, r"gateway echoed \[redacted\]") as caught:
+                stage_sdk.backfill_lance(
+                    "/source.lance", "/stage", secrets={"AWS_SECRET_ACCESS_KEY": "fake-secret"},
+                )
+            self.assertNotIn("fake-secret", str(caught.exception))
+
+    def test_build_index_invokes_the_worker_and_returns_its_result(self):
+        with patch("ray_driver._invoke", return_value={"dataset_version": 4, "index_name": "v"}) as invoke:
+            result = stage_sdk.build_lance_index(
+                "/source.lance", "embedding", kind="vector", num_partitions=3,
+                metric="dot", name="v",
+            )
+        self.assertEqual(result, {"dataset_version": 4, "index_name": "v"})
+        self.assertEqual(invoke.call_args.args[1][-6:],
+                         ["--num-partitions", "3", "--metric", "dot", "--name", "v"])
+
+    def test_stage_sdk_passes_paimon_bindings_and_checks_duplicates(self):
+        with patch("stage_sdk.subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "Duplicate table name"):
+                run_stage(sql="SELECT id FROM p", output_root="/stage",
+                          paimon_tables={"p": "/paimon"}, lance_tables={"p": "/lance"})
+            run.assert_not_called()
+            run.return_value = subprocess.CompletedProcess([], 0, json.dumps(manifest()), "")
+            result = run_stage(sql="SELECT id FROM p", output_root="/stage",
+                               paimon_tables={"p": Path("/paimon")})
+            self.assertEqual(result.output_rows, 3)
+            self.assertIn("--paimon-table=p=/paimon", run.call_args.args[0])
+
+
 class StageResultTests(unittest.TestCase):
     def test_empty_manifest_returns_empty_inventories(self):
         with tempfile.TemporaryDirectory() as directory:

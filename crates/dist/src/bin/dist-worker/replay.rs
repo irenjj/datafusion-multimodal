@@ -149,7 +149,7 @@ impl ReplayOptions {
         let workspace = output.replay.workspace(attempt_id);
         let input = output.location.child_directory(&workspace.join("input"))?;
         let retry = output.retry_root(attempt_id)?;
-        let job = StageJob::plan_with_stores(
+        let job = Box::pin(StageJob::plan_with_stores(
             PlanningOptions {
                 sql: self.sql.clone(),
                 tables: vec![format!("{name}={}", input.input_path()?)],
@@ -157,6 +157,8 @@ impl ReplayOptions {
                 stage_dlq_tables: vec![],
                 #[cfg(feature = "lake")]
                 lance_tables: vec![],
+                #[cfg(feature = "lake")]
+                paimon_tables: vec![],
                 sink: SinkOptions {
                     row_key: Some(self.row_key.clone()),
                 },
@@ -164,7 +166,7 @@ impl ReplayOptions {
             },
             input_stores,
             Some(&input),
-        )
+        ))
         .await?;
         Ok(Preparation::Pending(Box::new(PendingReplay {
             job,

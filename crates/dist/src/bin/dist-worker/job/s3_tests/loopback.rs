@@ -15,6 +15,7 @@ use super::{Command, Location, Result, StorePath, Url, lance_s3_roundtrip};
 
 const CHILD_ENDPOINT: &str = "DF_DIST_TEST_S3_LOOPBACK";
 const DATASET: &str = "s3://lance-fixture/source%20data.lance";
+const REJECT_COMMIT: &str = "lance_backfill_reports_a_rejected_conditional_manifest";
 
 #[tokio::test]
 async fn lance_backfill_uses_conditional_put_by_default() -> Result<()> {
@@ -23,7 +24,7 @@ async fn lance_backfill_uses_conditional_put_by_default() -> Result<()> {
     }
     let location = Location::parse(DATASET)?;
     let store = location.store()?;
-    lance_s3_roundtrip(store.clone()).await?;
+    lance_s3_roundtrip(store.clone(), false).await?;
 
     let from = StorePath::from("staged");
     let to = StorePath::from("published");
@@ -53,6 +54,14 @@ async fn lance_backfill_uses_conditional_put_by_default() -> Result<()> {
 }
 
 #[tokio::test]
+async fn lance_backfill_reports_a_rejected_conditional_manifest() -> Result<()> {
+    if std::env::var_os(CHILD_ENDPOINT).is_none() {
+        return run_child(REJECT_COMMIT, &[]).await;
+    }
+    lance_s3_roundtrip(Location::parse(DATASET)?.store()?, true).await
+}
+
+#[tokio::test]
 async fn lance_backfill_diagnoses_explicit_multipart_411() -> Result<()> {
     let Ok(endpoint) = std::env::var(CHILD_ENDPOINT) else {
         return run_child(
@@ -62,7 +71,7 @@ async fn lance_backfill_diagnoses_explicit_multipart_411() -> Result<()> {
         .await;
     };
     let location = Location::parse(DATASET)?;
-    let message = lance_s3_roundtrip(location.store()?)
+    let message = lance_s3_roundtrip(location.store()?, false)
         .await
         .unwrap_err()
         .to_string();
@@ -98,7 +107,7 @@ async fn lance_backfill_explains_create_copy_limit() -> Result<()> {
         .await;
     }
     let location = Location::parse(DATASET)?;
-    let message = lance_s3_roundtrip(location.store()?)
+    let message = lance_s3_roundtrip(location.store()?, false)
         .await
         .unwrap_err()
         .to_string();
@@ -139,29 +148,33 @@ async fn run_child(test: &str, settings: &[(&str, &str)]) -> Result<()> {
         let mut objects = BTreeMap::new();
         loop {
             let (socket, _) = listener.accept().await?;
-            respond(socket, &endpoint, &mut objects).await?;
+            respond(socket, &endpoint, &mut objects, test == REJECT_COMMIT).await?;
         }
     };
-    tokio::select! {
-        result = serve => result,
-        output = SpawnedTask::spawn_blocking(move || command.output()) => {
-            let output = output.map_err(std::io::Error::other)??;
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            Ok(())
+    tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            result = serve => result,
+            output = SpawnedTask::spawn_blocking(move || command.output()) => {
+                let output = output.map_err(std::io::Error::other)??;
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(
+                    output.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                Ok(())
+            }
         }
-        _ = tokio::time::sleep(Duration::from_secs(30)) => panic!("loopback S3 test timed out"),
-    }
+    })
+    .await
+    .expect("loopback S3 test timed out")
 }
 
 async fn respond(
     socket: TcpStream,
     endpoint: &str,
     objects: &mut BTreeMap<String, Vec<u8>>,
+    reject_commit: bool,
 ) -> Result<()> {
     let mut request = BufReader::new(socket);
     let mut line = String::new();
@@ -292,10 +305,12 @@ async fn respond(
             let create = headers
                 .get("if-none-match")
                 .is_some_and(|value| value == "*");
-            if key.contains("/data/backfill-") || key == "published" {
-                assert!(create, "column publication requires If-None-Match: *");
+            let commit = key.ends_with("/_versions/18446744073709551613.manifest")
+                || key.ends_with("/_versions/2.manifest");
+            if key.contains("/data/backfill-") || key == "published" || commit {
+                assert!(create, "backfill publication requires If-None-Match: *");
             }
-            if create && objects.contains_key(&key) {
+            if (commit && reject_commit) || (create && objects.contains_key(&key)) {
                 body = b"<Error><Code>PreconditionFailed</Code></Error>".to_vec();
                 "412 Precondition Failed"
             } else {

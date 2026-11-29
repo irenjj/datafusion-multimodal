@@ -10,7 +10,7 @@ This workspace extends Apache DataFusion with multimodal inference, lake table a
 
 - [`datafusion-ai`](crates/ai) defines Arrow contracts for media references, inference results, and row errors. Its `runtime` feature adds chat, vision, embedding, and reranking operators. `http` adds an OpenAI-compatible backend. `session` integrates the operators into DataFusion SQL and DataFrame planning.
 - [`datafusion-lake`](crates/lake) provides snapshot-pinned Lance and Paimon scans, vector and hybrid search, and Lance column backfill. It binds external storage through DataFusion object stores and carries media as references until a caller needs the bytes.
-- [`datafusion-dist`](crates/dist) turns eligible DataFusion plans into map-only splits. The `dist-worker` binary publishes durable Parquet outputs and supports replay of failed rows. A Python driver can schedule splits on Ray.
+- [`datafusion-dist`](crates/dist) turns eligible DataFusion plans into map-only splits. The worker publishes durable Parquet output and replays failed rows. Its Python driver schedules splits on Ray. With the `lake` feature, the worker also scans local Paimon snapshots, backfills Lance columns with local or Ray workers, and builds Lance vector and full-text indexes. See the [distributed worker guide](docs/VERIFICATION.md#distributed-parquet-worker).
 
 ## Build and test
 
