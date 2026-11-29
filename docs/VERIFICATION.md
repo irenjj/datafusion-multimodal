@@ -38,6 +38,8 @@ For focused mutation testing, run `cargo mutants -p datafusion-ai --no-default-f
 
 The lake providers pin the dataset version or table snapshot at open. Paimon reads the data manifest lists at scan planning or when index requirements need coverage validation at open. Each logical split carries `df.lake.split` v1 in `PartitionedFile.extensions` and leaves `PartitionedFile.range` unset. A split either omits row ranges for full coverage or carries a nonempty list. Replaying a file group consumes that extension at execution. Replay uses the pinned table and scan configuration.
 
+`PaimonReadOnlyTable::open_path` opens a FileIO-readable main-branch table by absolute path or credential-free URI and loads the schema referenced by the selected snapshot.
+
 The `df.lake.scan` v1 template records the pinned snapshot and scan options. Credentials stay in the worker runtime, split assignments and the output schema travel separately, and blob metadata stays in the table. The worker opens the pinned snapshot when it executes its first bound split and reuses that handle for later splits on the same template. Split binding fails closed on unsupported versions, invalid or mismatched table URIs, snapshot mismatches, and split IDs that differ from the SHA-256 of their payloads.
 
 `LakeObjectStores` binds caller-supplied `Arc<dyn ObjectStore>` clients to schemes or credential-free URL prefixes. The longest prefix matching whole path segments within the same authority takes precedence over the scheme binding. The coordinator opens Lance with `LanceReadOnlyTable::open_with_stores`, each worker registers its own bindings through `LakeRuntimeConfig::with_object_stores`, and each backfill stage receives its own store configuration. Dataset URLs travel on the wire. Credentials and store clients stay in the process that uses them.
@@ -57,6 +59,10 @@ Plans, work units and receipts use typed JSON v1 envelopes with a 16 MiB limit. 
 With the pinned Paimon dependency, `prepare_backfill` fails closed with `NotImplemented` because the column-only write and conditional commit APIs are private and the schema and snapshot require atomic publication.
 
 ## Lake retrieval contract
+
+The Lake Lance index builders pin the latest V2 snapshot at open. `build_lance_vector_index` trains IVF-Flat on fixed-size Float32 lists with L2, cosine or dot distance. `build_lance_fts_index` trains BM25 on Utf8 or LargeUtf8. The fragment reader applies deletion vectors and preserves the physical addresses of visible rows. Stable-row-ID tables use their stored row IDs as index keys. Both builders skip NULL values, and IVF-Flat also skips vectors with NULL elements. The published coverage includes every fragment in the pinned manifest, including fragments with no indexable values.
+
+Each build reserves a new UUID directory with a create-only write. It checks the pinned manifest identity and publishes through one conditional Lance `CreateIndex` transaction. The successful commit advances the version by one. A stale baseline or a competing commit rejects publication and leaves the attempt's index files as orphans invisible to readers. S3 stores must support atomic `PutMode::Create`.
 
 Open a snapshot with `LakeTableOptions::required_indices` listing the vector index and, for hybrid retrieval, the full-text index. Register the open handle in `LakeSearchCatalog` and register the two table functions with the host. Paimon retrieval requires Data Evolution, row tracking and global indexes. Primary-key search is unsupported.
 

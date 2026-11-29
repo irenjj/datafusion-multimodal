@@ -9,6 +9,8 @@ pub mod backfill;
 #[doc(hidden)]
 pub mod dist;
 mod filter;
+#[doc(hidden)]
+pub mod index_build;
 mod lance_table;
 mod media;
 mod paimon_table;

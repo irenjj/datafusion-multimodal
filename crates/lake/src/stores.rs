@@ -4,10 +4,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path as FsPath;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion_common::{Result, plan_datafusion_err};
+use datafusion_common::{Result, plan_datafusion_err, plan_err};
 use lance::dataset::builder::DatasetBuilder;
 use lance::session::Session;
 use lance_io::object_store::{
@@ -19,6 +20,26 @@ use object_store::{ObjectStore, path::Path};
 use url::Url;
 
 type Store = Arc<dyn ObjectStore>;
+
+pub(crate) fn dataset_url(uri: &str, operation: &str) -> Result<Url> {
+    let url = if FsPath::new(uri).is_absolute() {
+        Url::from_file_path(uri).ok()
+    } else {
+        Url::parse(uri).ok()
+    }
+    .ok_or_else(|| {
+        plan_datafusion_err!("{operation} requires an absolute dataset URI")
+    })?;
+    if url.cannot_be_a_base()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return plan_err!("{operation} requires a credential-free dataset URI");
+    }
+    Ok(url)
+}
 
 /// Process-local object stores for Lance dataset URLs.
 ///

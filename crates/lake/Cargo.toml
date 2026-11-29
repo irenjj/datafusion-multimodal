@@ -35,27 +35,27 @@ futures = { workspace = true }
 hex = { workspace = true }
 lance = { workspace = true }
 lance-core = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
+lance-file = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 lance-index = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 lance-io = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
+lance-linalg = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 lance-table-runtime = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 object_store = { workspace = true }
 paimon = { workspace = true }
 paimon-vindex-core = "=0.6.0"
+prost = { workspace = true }
+prost-types = "0.14"
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 url = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 datafusion-optimizer = { workspace = true }
-lance-file = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
-lance-linalg = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 lance-table = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 lance-testing = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false, features = [
     "datafusion",
 ] }
-prost = { workspace = true }
-prost-types = "0.14"
 tempfile = { workspace = true }
 tokio = { workspace = true }
-uuid = { workspace = true }

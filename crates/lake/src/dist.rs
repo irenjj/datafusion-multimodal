@@ -23,13 +23,13 @@ use datafusion_datasource::{FileExtensions, PartitionedFile};
 use datafusion_execution::{TaskContext, config::SessionConfig};
 use datafusion_physical_plan::ExecutionPlan;
 use lance::dataset::builder::DatasetBuilder;
-use paimon::io::{FileIO, FileIOBuilder};
+use paimon::io::FileIO;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use self::filter::ScanFilter;
 use crate::lance_table::{LanceScan, LanceScanSpec};
-use crate::paimon_table::{PaimonScan, PaimonScanSpec, paimon_scan_error};
+use crate::paimon_table::{PaimonScan, PaimonScanSpec, default_paimon_file_io};
 use crate::scan::{LakeScan, LakeSource};
 use crate::{
     LAKE_SPLIT_EXT_VERSION, LakeObjectStores, LakeSplitExt, LakeSplitPayload,
@@ -155,15 +155,7 @@ impl LakeRuntimeConfig {
         if let Some(provider) = &self.paimon {
             return provider(uri);
         }
-        let url = Url::parse(uri).ok();
-        let scheme = if Path::new(uri).is_absolute() {
-            "file"
-        } else {
-            url.as_ref().map_or("file", Url::scheme)
-        };
-        FileIOBuilder::new(scheme)
-            .build()
-            .map_err(paimon_scan_error)
+        default_paimon_file_io(uri)
     }
 }
 

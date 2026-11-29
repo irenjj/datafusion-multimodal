@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{Array, BinaryArray, BooleanArray, LargeBinaryArray, RecordBatch};
@@ -26,7 +28,7 @@ use datafusion_physical_plan::ExecutionPlan;
 use futures::{TryStreamExt, stream::BoxStream};
 use paimon::arrow::build_read_arrow_schema;
 use paimon::catalog::Identifier;
-use paimon::io::{FileRead, InputFile};
+use paimon::io::{FileIO, FileIOBuilder, FileRead, InputFile};
 use paimon::spec::{
     BlobDescriptor, DataEvolutionIndexSourceMeta, DataType, FileKind, IndexManifest,
     Predicate, PredicateBuilder, Snapshot,
@@ -35,12 +37,14 @@ use paimon::table::{SchemaManager, SnapshotManager};
 use paimon::{DataSplit, ReadBuilder, RowRange, Table};
 use paimon_vindex_core::{diskann_io, io as ivfpq_io, ivfflat_io, ivfrq_io, ivfsq_io};
 use sha2::{Digest, Sha256};
+use url::Url;
 
 use crate::dist::LakeRuntimeConfig;
 use crate::filter;
 use crate::media::{external, media_array};
 use crate::scan::{LakeScan, ScanHandle, make_batch, projected_schema, scan_plan};
 use crate::split::{LakeSplitExt, LakeSplitPayload, paimon_ranges, partition_key};
+use crate::stores::dataset_url;
 use crate::validation::{LakeTableOptions, RequiredIndexSpec, blob_mime};
 
 type BlobColumns = Arc<HashMap<String, Option<String>>>;
@@ -75,17 +79,41 @@ impl PaimonReadOnlyTable {
         if table.schema().core_options().is_format_table() {
             return plan_err!("Paimon format tables have no snapshot to pin");
         }
-        let manager = table.snapshot_manager();
-        let snapshot = match snapshot_id {
-            Some(id) => manager.get_snapshot(id).await.map(Some),
-            None => manager.get_latest_snapshot().await,
-        }
-        .map_err(|e| plan_datafusion_err!("Cannot open Paimon snapshot: {e}"))?
-        .ok_or_else(|| plan_datafusion_err!("Paimon table has no readable snapshot"))?;
+        let snapshot = resolve_snapshot(&table.snapshot_manager(), snapshot_id).await?;
+        Self::open_snapshot(table, snapshot, options).await
+    }
+
+    /// Open a Paimon table by absolute path or credential-free URI and pin
+    /// `snapshot_id` or its latest snapshot, using that snapshot's schema.
+    /// Supports main-branch tables readable directly through FileIO. The default
+    /// FileIO is constructed from the URI scheme without storage credential properties.
+    ///
+    /// # Errors
+    /// Returns an error for an invalid path, an unreadable snapshot or failed table validation.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub async fn open_path(
+        table_uri: &str,
+        snapshot_id: Option<i64>,
+        options: &LakeTableOptions,
+    ) -> Result<Self> {
+        let location = direct_table_location(table_uri)?;
+        let file_io = default_paimon_file_io(&location)?;
+        let manager = SnapshotManager::new(file_io.clone(), location.to_string());
+        let snapshot = resolve_snapshot(&manager, snapshot_id).await?;
+        let table = direct_table(file_io, &location, snapshot.schema_id()).await?;
+        Self::open_snapshot(table, snapshot, options).await
+    }
+
+    async fn open_snapshot(
+        table: Table,
+        snapshot: Snapshot,
+        options: &LakeTableOptions,
+    ) -> Result<Self> {
         let table = pin_table(&table, &snapshot).await?;
-        if snapshot.id() <= 0 || snapshot_id.is_some_and(|id| id != snapshot.id()) {
-            return plan_err!("Invalid Paimon snapshot identity {}", snapshot.id());
-        }
         let raw = raw_schema(&table)?;
         let (schema, blobs) = lake_schema(&table, &raw)?;
         validate_indices(&table, &snapshot, &raw, options).await?;
@@ -398,22 +426,7 @@ impl PaimonScan {
                 "Opened Paimon snapshot does not match the pinned snapshot and schema"
             );
         }
-        let schema = SchemaManager::new(file_io.clone(), spec.table_uri.clone())
-            .schema(spec.schema_id)
-            .await
-            .map_err(paimon_scan_error)?;
-        if schema.id() != spec.schema_id {
-            return plan_err!("Opened Paimon schema does not match the pinned schema");
-        }
-        let table = Table::from_resolved_schema(
-            file_io,
-            Identifier::new("lake", "scan"),
-            spec.table_uri.clone(),
-            schema.as_ref().clone(),
-            "main",
-        )
-        .map_err(paimon_scan_error)?;
-        check_direct_read(&table)?;
+        let table = direct_table(file_io, &spec.table_uri, spec.schema_id).await?;
         let table = pin_table(&table, &snapshot).await?;
         let raw = raw_schema(&table)?;
         let (schema, blobs) = lake_schema(&table, &raw)?;
@@ -528,6 +541,78 @@ impl OpenedPaimonScan {
             .collect::<Result<Vec<_>>>()?;
         make_batch(Arc::clone(schema), columns, batch.num_rows())
     }
+}
+
+fn direct_table_location(uri: &str) -> Result<Cow<'_, str>> {
+    if Path::new(uri).is_absolute() {
+        return Ok(Cow::Borrowed(uri));
+    }
+    let url = dataset_url(uri, "Paimon path open")?;
+    // The URL parser can discard an empty user-info delimiter.
+    if uri.split_once("://").is_some_and(|(_, rest)| {
+        rest.split('/')
+            .next()
+            .is_some_and(|authority| authority.contains('@'))
+    }) {
+        return plan_err!("Paimon path open requires a credential-free dataset URI");
+    }
+    if url.scheme() == "file" {
+        return url
+            .to_file_path()
+            .ok()
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .map(Cow::Owned)
+            .ok_or_else(|| plan_datafusion_err!("Invalid local Paimon table URI"));
+    }
+    Ok(Cow::Borrowed(uri))
+}
+
+pub(crate) fn default_paimon_file_io(uri: &str) -> Result<FileIO> {
+    let url = Url::parse(uri).ok();
+    let scheme = if Path::new(uri).is_absolute() {
+        "file"
+    } else {
+        url.as_ref().map_or("file", Url::scheme)
+    };
+    FileIOBuilder::new(scheme)
+        .build()
+        .map_err(paimon_scan_error)
+}
+
+async fn resolve_snapshot(
+    manager: &SnapshotManager,
+    snapshot_id: Option<i64>,
+) -> Result<Snapshot> {
+    let snapshot = match snapshot_id {
+        Some(id) => manager.get_snapshot(id).await.map(Some),
+        None => manager.get_latest_snapshot().await,
+    }
+    .map_err(|e| plan_datafusion_err!("Cannot open Paimon snapshot: {e}"))?
+    .ok_or_else(|| plan_datafusion_err!("Paimon table has no readable snapshot"))?;
+    if snapshot.id() <= 0 || snapshot_id.is_some_and(|id| id != snapshot.id()) {
+        return plan_err!("Invalid Paimon snapshot identity {}", snapshot.id());
+    }
+    Ok(snapshot)
+}
+
+async fn direct_table(file_io: FileIO, location: &str, schema_id: i64) -> Result<Table> {
+    let schema = SchemaManager::new(file_io.clone(), location.to_owned())
+        .schema(schema_id)
+        .await
+        .map_err(paimon_scan_error)?;
+    if schema.id() != schema_id {
+        return plan_err!("Opened Paimon schema does not match the pinned schema");
+    }
+    let table = Table::from_resolved_schema(
+        file_io,
+        Identifier::new("lake", "scan"),
+        location.to_owned(),
+        schema.as_ref().clone(),
+        "main",
+    )
+    .map_err(paimon_scan_error)?;
+    check_direct_read(&table)?;
+    Ok(table)
 }
 
 fn check_direct_read(table: &Table) -> Result<()> {

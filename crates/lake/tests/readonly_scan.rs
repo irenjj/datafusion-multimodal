@@ -17,6 +17,9 @@ mod store;
 
 use std::sync::Arc;
 
+use arrow::array::{Int32Array, RecordBatch};
+use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
+use arrow::datatypes::{DataType, Field, Schema};
 use datafusion_catalog::default_table_source::provider_as_source;
 use datafusion_catalog::{Session, TableProvider};
 use datafusion_common::DataFusionError;
@@ -36,6 +39,9 @@ use datafusion_optimizer::{Optimizer, OptimizerContext};
 use datafusion_physical_plan::collect;
 use lance_table_runtime::write::WriteMode;
 use lance_testing::datafusion::TestSession;
+use paimon::spec::{DataType as PaimonType, IntType, SchemaChange};
+use paimon::{Catalog, CatalogOptions, FileSystemCatalog, Options};
+use url::Url;
 
 use fixtures::{
     file_config, ids, new_paimon, scalar_paimon_schema, scalar_rows, scan, write_lance,
@@ -124,6 +130,145 @@ async fn paimon_pins_latest_and_explicit_snapshots() {
 }
 
 #[tokio::test]
+async fn paimon_open_path_uses_the_schema_of_the_selected_snapshot() {
+    let directory = tempfile::tempdir().unwrap();
+    let warehouse = directory.path().join("warehouse with space");
+    let table = new_paimon(&warehouse, scalar_paimon_schema().build().unwrap()).await;
+    let options = LakeTableOptions::default();
+    write_paimon(&table, &scalar_rows(0)).await;
+    let first = PaimonReadOnlyTable::open(table.clone(), None, &options)
+        .await
+        .unwrap();
+
+    let mut catalog_options = Options::new();
+    catalog_options.set(CatalogOptions::WAREHOUSE, warehouse.to_str().unwrap());
+    let catalog = FileSystemCatalog::new(catalog_options).unwrap();
+    catalog
+        .alter_table(
+            table.identifier(),
+            vec![SchemaChange::add_column(
+                "note".into(),
+                PaimonType::Int(IntType::new()),
+            )],
+            false,
+        )
+        .await
+        .unwrap();
+    let evolved = catalog.get_table(table.identifier()).await.unwrap();
+    assert_ne!(evolved.schema().id(), table.schema().id());
+    let before_append = PaimonReadOnlyTable::open_path(table.location(), None, &options)
+        .await
+        .unwrap();
+    assert_eq!(before_append.snapshot_id(), first.snapshot_id());
+    assert_eq!(before_append.schema(), first.schema());
+    assert!(before_append.schema().field_with_name("note").is_err());
+
+    let next = scalar_rows(6);
+    let fields = next
+        .schema()
+        .fields()
+        .iter()
+        .cloned()
+        .chain([Arc::new(Field::new("note", DataType::Int32, true))])
+        .collect::<Vec<_>>();
+    let mut columns = next.columns().to_vec();
+    columns.push(Arc::new(Int32Array::from_iter_values(6..12)));
+    let next = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    write_paimon(&evolved, &next).await;
+    let local_url = Url::from_file_path(evolved.location()).unwrap();
+    for (location, snapshot, expected_rows) in [
+        (evolved.location(), Some(first.snapshot_id()), 6),
+        (local_url.as_str(), None, 12),
+    ] {
+        let by_path = PaimonReadOnlyTable::open_path(location, snapshot, &options)
+            .await
+            .unwrap();
+        let by_catalog = PaimonReadOnlyTable::open(evolved.clone(), snapshot, &options)
+            .await
+            .unwrap();
+        assert_eq!(by_path.snapshot_id(), by_catalog.snapshot_id());
+        assert_eq!(by_path.schema(), by_catalog.schema());
+        assert_eq!(
+            by_path.schema().field_with_name("note").is_ok(),
+            snapshot.is_none()
+        );
+        let by_path_rows = scan(&by_path, None, &[], None).await;
+        assert_eq!(ids(&by_path_rows), (0..expected_rows).collect::<Vec<_>>());
+        let by_catalog_rows = scan(&by_catalog, None, &[], None).await;
+        let sort = |batches: &[RecordBatch]| {
+            let batch = concat_batches(&by_path.schema(), batches).unwrap();
+            let order = sort_to_indices(batch.column(0), None, None).unwrap();
+            take_record_batch(&batch, &order).unwrap()
+        };
+        assert_eq!(sort(&by_path_rows), sort(&by_catalog_rows));
+    }
+}
+
+#[tokio::test]
+async fn paimon_open_path_rejects_unreadable_tables_and_credential_uris() {
+    let directory = tempfile::tempdir().unwrap();
+    let table =
+        new_paimon(directory.path(), scalar_paimon_schema().build().unwrap()).await;
+    let options = LakeTableOptions::default();
+    let error = PaimonReadOnlyTable::open_path(table.location(), None, &options)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("no readable snapshot"),
+        "{error}"
+    );
+    write_paimon(&table, &scalar_rows(0)).await;
+    let error = PaimonReadOnlyTable::open_path(table.location(), Some(99), &options)
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("Cannot open Paimon snapshot"),
+        "{error}"
+    );
+    let missing = directory.path().join("missing");
+    assert!(
+        PaimonReadOnlyTable::open_path(missing.to_str().unwrap(), None, &options)
+            .await
+            .is_err()
+    );
+    assert!(
+        PaimonReadOnlyTable::open_path("relative/table", None, &options)
+            .await
+            .is_err()
+    );
+
+    for uri in [
+        "s3://lake-test-user:lake-test-password@example.invalid/table",
+        "s3://@example.invalid/table",
+        "file:///tmp/table?token=lake-test-query",
+        "file:///tmp/table#lake-test-fragment",
+    ] {
+        let error = PaimonReadOnlyTable::open_path(uri, None, &options)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("credential-free"), "{error}");
+        assert!(!error.contains("lake-test-"), "{error}");
+        assert!(!error.contains(uri), "{error}");
+    }
+
+    let format_dir = tempfile::tempdir().unwrap();
+    let schema = paimon::spec::Schema::builder()
+        .column("id", PaimonType::Int(IntType::new()))
+        .option("type", "format-table")
+        .option("file.format", "parquet")
+        .build()
+        .unwrap();
+    let format = new_paimon(format_dir.path(), schema).await;
+    assert!(format.schema().core_options().is_format_table());
+    assert!(
+        PaimonReadOnlyTable::open_path(format.location(), None, &options)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn paimon_open_without_required_indices_defers_manifest_reads() {
     let directory = tempfile::tempdir().unwrap();
     let table =
@@ -169,13 +314,7 @@ async fn check_projection_filter_and_limit(table: Arc<dyn TableProvider>) {
     }
     let empty = scan(table.as_ref(), Some(&[]), &[], None).await;
     assert!(empty.iter().all(|batch| batch.num_columns() == 0));
-    assert_eq!(
-        empty
-            .iter()
-            .map(arrow::array::RecordBatch::num_rows)
-            .sum::<usize>(),
-        6
-    );
+    assert_eq!(empty.iter().map(RecordBatch::num_rows).sum::<usize>(), 6);
     let no_rows = scan(table.as_ref(), None, &[], Some(0)).await;
     assert!(no_rows.is_empty());
     assert_eq!(
@@ -235,13 +374,7 @@ async fn check_projection_filter_and_limit(table: Arc<dyn TableProvider>) {
     )
     .await;
     assert!(limited.iter().all(|batch| batch.num_columns() == 0));
-    assert_eq!(
-        limited
-            .iter()
-            .map(arrow::array::RecordBatch::num_rows)
-            .sum::<usize>(),
-        1
-    );
+    assert_eq!(limited.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 
     let unsupported = (col("id") + lit(1)).eq(lit(3));
     let session = TestSession::default();

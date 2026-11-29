@@ -36,7 +36,7 @@ use object_store::{
     PutPayload, PutResult,
 };
 use sha2::{Digest, Sha256};
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Notify};
 use url::Url;
 
 pub(super) const URI: &str = "s3://test-bucket/lake/nested%20prefix/source.lance";
@@ -189,11 +189,19 @@ pub(super) struct ManifestProbe {
 }
 
 #[derive(Debug, Default)]
+pub(super) struct IndexReservationProbe {
+    pub(super) prefix: Path,
+    pub(super) reached: Notify,
+    pub(super) resume: Notify,
+}
+
+#[derive(Debug, Default)]
 pub(super) struct ObservedStore {
     pub(super) inner: Arc<InMemory>,
     pub(super) read_ops: AtomicUsize,
     pub(super) fetched: Mutex<HashMap<Path, u64>>,
     pub(super) manifest: Option<ManifestProbe>,
+    pub(super) index_reservation: Option<IndexReservationProbe>,
     pub(super) reject_conditional_copy: bool,
 }
 
@@ -244,6 +252,13 @@ impl ObjectStore for ObservedStore {
         payload: PutPayload,
         options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if let Some(probe) = &self.index_reservation
+            && options.mode == PutMode::Create
+            && path.prefix_matches(&probe.prefix)
+        {
+            probe.reached.notify_one();
+            probe.resume.notified().await;
+        }
         let Some(probe) = self.manifest.as_ref().filter(|probe| probe.path == *path)
         else {
             return self.inner.put_opts(path, payload, options).await;

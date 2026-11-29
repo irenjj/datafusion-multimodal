@@ -4,7 +4,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::Path;
 use std::sync::OnceLock;
 
 use arrow::datatypes::{DataType, Fields, Schema};
@@ -330,21 +329,7 @@ pub(super) fn add_rows(total: u64, rows: u64) -> Result<u64> {
 }
 
 pub(super) fn dataset_url(uri: &str) -> Result<Url> {
-    let url = if Path::new(uri).is_absolute() {
-        Url::from_file_path(uri).ok()
-    } else {
-        Url::parse(uri).ok()
-    }
-    .ok_or_else(|| plan_datafusion_err!("Backfill requires an absolute dataset URI"))?;
-    if url.cannot_be_a_base()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return plan_err!("Backfill requires a credential-free dataset URI");
-    }
-    Ok(url)
+    crate::stores::dataset_url(uri, "Backfill")
 }
 
 pub(super) fn validate_columns<'a>(

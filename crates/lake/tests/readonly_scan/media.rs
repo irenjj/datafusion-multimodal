@@ -13,6 +13,7 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Schema};
 use bytes::Bytes;
 use datafusion_ai::{MediaRef, MediaRefType, MediaResolver};
+use datafusion_catalog::TableProvider;
 use datafusion_common::DataFusionError;
 use datafusion_execution::object_store::{
     DefaultObjectStoreRegistry, ObjectStoreRegistry,
@@ -415,8 +416,21 @@ async fn paimon_descriptors_scan_with_payload_offline() {
     )
     .await;
     std::fs::rename(&payload, &offline).unwrap();
-    let table = PaimonReadOnlyTable::open(table, None, &LakeTableOptions::default())
+    let options = LakeTableOptions::default();
+    let by_path = PaimonReadOnlyTable::open_path(table.location(), None, &options)
         .await
+        .unwrap();
+    let table = PaimonReadOnlyTable::open(table, None, &options)
+        .await
+        .unwrap();
+    assert_eq!(by_path.snapshot_id(), table.snapshot_id());
+    assert_eq!(by_path.schema(), table.schema());
+    let batches = scan(&by_path, None, &[], None).await;
+    assert_eq!(batches, scan(&table, None, &[], None).await);
+    batches[0]
+        .schema()
+        .field(1)
+        .try_extension_type::<MediaRefType>()
         .unwrap();
     let refs = read_references(&scan(&table, Some(&[1]), &[], None).await);
     assert_eq!(refs.len(), 4);

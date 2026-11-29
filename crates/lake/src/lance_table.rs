@@ -24,6 +24,7 @@ use lance::dataset::fragment::FileFragment;
 use lance::dataset::scanner::{FragmentSlice, Scanner};
 use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
 use lance::session::UnregisteredExternalBlobPolicy;
+use lance::table::format::Manifest;
 use lance_core::ROW_ID;
 use lance_core::datatypes::{BlobHandling, BlobVersion};
 use lance_core::utils::blob::blob_path;
@@ -32,6 +33,7 @@ use lance_table_runtime::blob::locate::{
     StoredBlob, blob_version_from_descriptions, data_file_key_from_path,
 };
 use object_store::path::Path;
+use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::dist::LakeRuntimeConfig;
@@ -761,6 +763,13 @@ pub(crate) fn lance_scan_error(error: lance::Error) -> DataFusionError {
     } else {
         external(error)
     }
+}
+
+pub(crate) fn manifest_identity(manifest: &Manifest) -> String {
+    let hash = Sha256::new()
+        .chain_update(manifest.timestamp_nanos.to_le_bytes())
+        .chain_update(manifest.transaction_file.as_deref().unwrap_or_default());
+    hex::encode(hash.finalize())
 }
 
 async fn validate_indices(

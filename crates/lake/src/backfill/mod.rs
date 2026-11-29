@@ -70,7 +70,7 @@ impl<'a> From<&'a ObjectStoreParams> for BackfillRuntime<'a> {
 }
 
 impl BackfillRuntime<'_> {
-    fn lance_builder(self, uri: &Url) -> TableBuilder {
+    pub(crate) fn lance_builder(self, uri: &Url) -> TableBuilder {
         match self.0 {
             StoreBinding::LanceParams(params) => {
                 TableBuilder::from_uri(uri.as_str()).with_store_params(params.clone())

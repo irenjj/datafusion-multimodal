@@ -11,7 +11,7 @@ use arrow::datatypes::Schema;
 use datafusion_common::{Result, exec_err, not_impl_err, plan_datafusion_err, plan_err};
 use futures::{Stream, StreamExt, TryStreamExt, pin_mut, stream};
 use lance::dataset::transaction::{Operation, Transaction};
-use lance::table::format::{Fragment, Manifest, ManifestBuildConfig};
+use lance::table::format::{Fragment, ManifestBuildConfig};
 use lance_core::datatypes::Schema as LanceSchema;
 use lance_io::object_store::ObjectStore;
 use lance_table_runtime::commit::{
@@ -23,7 +23,7 @@ use object_store::ObjectStoreExt;
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use crate::lance_table::lance_scan_error;
+use crate::lance_table::{lance_scan_error, manifest_identity};
 use crate::media::external;
 
 use super::BackfillRuntime;
@@ -359,13 +359,6 @@ async fn open_baseline(
         return plan_err!("Lance manifest identity differs from the backfill baseline");
     }
     Ok(table)
-}
-
-fn manifest_identity(manifest: &Manifest) -> String {
-    let hash = Sha256::new()
-        .chain_update(manifest.timestamp_nanos.to_le_bytes())
-        .chain_update(manifest.transaction_file.as_deref().unwrap_or_default());
-    hex::encode(hash.finalize())
 }
 
 fn column_schema(table: &Table, columns: &Schema) -> Result<LanceSchema> {
