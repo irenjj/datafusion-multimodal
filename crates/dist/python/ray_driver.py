@@ -73,15 +73,17 @@ def _attempt_error(message, details):
                          dlq_by_code=details.get("dlq_by_code"))
 
 
-def _receipt_artifact(receipt, attempt):
-    artifact = receipt.get("artifact") if isinstance(receipt, Mapping) else None
+def _receipt_artifact(receipt, attempt, stage_id=None):
+    if not isinstance(receipt, Mapping) or (stage_id is not None and receipt.get("stage_id") != stage_id):
+        return None
+    artifact = receipt.get("artifact")
     if isinstance(artifact, Mapping) and (artifact.get("split_id"), artifact.get("attempt_id")) == attempt.key:
         return artifact
 
 
 def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
           max_attempts=3, clock=time.monotonic, rate_limiter=None,
-          wait_for_dispatch=None, receipt_matches=None):
+          wait_for_dispatch=None, receipt_matches=None, stage_id=None):
     """Plan, execute, commit, and finalize using a worker command adapter.
 
     An executor provides submit(split_id, attempt_id), wait(handles, timeout),
@@ -89,8 +91,9 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
     that the attempt stopped or raise. Only the driver can publish a receipt.
     """
     _validate_dispatch(timeout, concurrency, max_attempts)
-    if receipt_matches is None:
-        receipt_matches = _receipt_artifact
+    def dispatch_key(split_id, attempt_id):
+        return (split_id, attempt_id) if stage_id is None else (stage_id, split_id, attempt_id)
+
     observes_attempts = rate_limiter is not None and rate_limiter.observes_attempts
     if rate_limiter is not None:
         rate_limiter.set_concurrency(concurrency)
@@ -113,11 +116,12 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
     def retire(handle, receipt=None, error=None, *, success=False):
         attempt = active.pop(handle)
         if rate_limiter is not None:
-            artifact = _receipt_artifact(receipt, attempt)
+            artifact = _receipt_artifact(receipt, attempt, stage_id)
+            parquet = (artifact.get("parquet") or artifact) if artifact is not None else None
             rate_limiter.release(
-                attempt.key,
+                dispatch_key(*attempt.key),
                 metrics=receipt.get("metrics") if artifact is not None else getattr(error, "metrics", None),
-                dlq_by_code=artifact.get("dlq_by_code") if artifact is not None else getattr(error, "dlq_by_code", None),
+                dlq_by_code=parquet.get("dlq_by_code") if parquet is not None else getattr(error, "dlq_by_code", None),
                 error_code=getattr(error, "code", None), success=success,
             )
 
@@ -132,14 +136,18 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
         while pending or active:
             while pending and len(active) < concurrency:
                 split_id, attempt_id, tries = pending[0]
-                if rate_limiter is not None and not rate_limiter.try_acquire((split_id, attempt_id)):
+                key = dispatch_key(split_id, attempt_id)
+                if rate_limiter is not None and not rate_limiter.try_acquire(key):
                     break
                 pending.popleft()
                 try:
-                    handle = executor.submit(split_id, attempt_id)
+                    if stage_id is None:
+                        handle = executor.submit(split_id, attempt_id)
+                    else:
+                        handle = executor.submit(split_id, attempt_id, stage_id=stage_id)
                 except BaseException:
                     if rate_limiter is not None:
-                        rate_limiter.release((split_id, attempt_id))
+                        rate_limiter.release(key)
                     raise
                 active[handle] = _Attempt(split_id, attempt_id, tries, clock() + timeout)
 
@@ -169,7 +177,8 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
                     retire(handle, error=error)
                     retry(attempt, error)
                     continue
-                valid = bool(receipt_matches(receipt, attempt))
+                valid = bool(receipt_matches(receipt, attempt) if receipt_matches is not None
+                             else _receipt_artifact(receipt, attempt, stage_id))
                 if expired:
                     executor.cancel(handle)
                 retire(handle, receipt, success=valid and not expired)
@@ -232,7 +241,7 @@ def _invoke(executable, args, *, payload, receipt=None, timeout=None, report_fai
     if result.returncode:
         detail = _redact(result.stderr, payload)
         message = f"dist-worker {args[0]} exited {result.returncode}: {detail.strip()}"
-        if args[0] == "run-split":
+        if args[0] in ("run-split", "run-dag-task"):
             with suppress(ValueError, AttributeError):
                 failure = json.loads(result.stdout).get("error")
                 raise _attempt_error(message, failure)
@@ -244,12 +253,17 @@ def _invoke(executable, args, *, payload, receipt=None, timeout=None, report_fai
 
 
 def _invoke_attempt(executable, job_path, split_id, attempt_id, *, payload, timeout,
-                    backfill=False, report_failure=False):
-    command, flag = (("write-lance-backfill-unit", "--fragment-id") if backfill
-                     else ("run-split", "--split-id"))
-    return _invoke(executable, [command, "--job", str(job_path), flag, str(split_id),
-                               "--attempt-id", str(attempt_id)],
-                   payload=payload, timeout=timeout, report_failure=report_failure)
+                    backfill=False, report_failure=False, stage_id=None):
+    if stage_id is not None:
+        command, flag = "run-dag-task", "--task-id"
+    elif backfill:
+        command, flag = "write-lance-backfill-unit", "--fragment-id"
+    else:
+        command, flag = "run-split", "--split-id"
+    args = [command, "--job", str(job_path), flag, str(split_id), "--attempt-id", str(attempt_id)]
+    if stage_id is not None:
+        args.extend(("--stage-id", str(stage_id)))
+    return _invoke(executable, args, payload=payload, timeout=timeout, report_failure=report_failure)
 
 
 def _s3_worker_location(worker):
@@ -347,18 +361,21 @@ class WorkerCli:
         self.payload = payload or {}
         self._prepared = prepared
 
+    def _plan_args(self, command):
+        args = [command, "--sql", self.sql, "--out", str(self.job_path),
+                "--output-root", self.output_root]
+        for flag, tables in zip(_TABLE_FLAGS, (
+                self.tables, self.stage_tables, self.stage_dlq_tables, self.lance_tables,
+                self.paimon_tables)):
+            for table in tables:
+                args.extend((flag, table))
+        if self.row_key is not None:
+            args.extend(("--row-key", self.row_key))
+        return args
+
     def plan(self):
         if not self._prepared:
-            args = ["plan", "--sql", self.sql, "--out", str(self.job_path),
-                    "--output-root", self.output_root]
-            for flag, tables in zip(_TABLE_FLAGS, (
-                    self.tables, self.stage_tables, self.stage_dlq_tables, self.lance_tables,
-                    self.paimon_tables)):
-                for table in tables:
-                    args.extend((flag, table))
-            if self.row_key is not None:
-                args.extend(("--row-key", self.row_key))
-            _invoke(self.local_executable, args, payload=self.payload)
+            _invoke(self.local_executable, self._plan_args("plan"), payload=self.payload)
         return json.loads(self.job_path.read_bytes())
 
     def commit(self, receipt):
@@ -376,6 +393,7 @@ class RayExecutor:
     def __init__(self, worker, timeout, address=None, *, confirm_stop=False, report_failure=False,
                  backfill=False):
         ray = _connect_ray(address)
+        ray.cloudpickle.register_pickle_by_value(sys.modules[__name__])
         self._ray = ray
         self._confirm_stop = confirm_stop
         self._payload = ray.put(worker.payload)
@@ -385,7 +403,7 @@ class RayExecutor:
         self._timeout = timeout
 
         @ray.remote(num_cpus=1, max_retries=0)
-        def run_split(executable, job, payload_refs, split_id, attempt_id, timeout):
+        def run_split(executable, job, payload_refs, split_id, attempt_id, timeout, stage_id=None):
             # Ray dereferences top-level task arguments before executing the task.
             payload = ray.get(payload_refs[0])
             with tempfile.TemporaryDirectory(prefix="dist-worker-") as directory:
@@ -398,16 +416,18 @@ class RayExecutor:
                     payload=payload,
                     backfill=backfill,
                     report_failure=report_failure,
+                    stage_id=stage_id,
                 )
 
         self._run_split = run_split
 
-    def submit(self, split_id, attempt_id):
+    def submit(self, split_id, attempt_id, *, stage_id=None):
         if self._job is None:
             self._job = self._ray.put(self._job_path.read_bytes())
-        return self._run_split.remote(
-            self._worker, self._job, (self._payload,), split_id, attempt_id, self._timeout
-        )
+        args = (self._worker, self._job, (self._payload,), split_id, attempt_id, self._timeout)
+        if stage_id is not None:
+            args += (stage_id,)
+        return self._run_split.remote(*args)
 
     def wait(self, handles, timeout):
         return _wait_ready(self._ray, handles, timeout)
@@ -460,7 +480,7 @@ def _wait_ready(ray, handles, timeout):
     return ready
 
 
-def _actor_job(stack, worker, args, *, observe_attempts=False, backfill=False):
+def _actor_job(stack, worker, args, *, observe_attempts=False, backfill=False, dag=False):
     import worker_pool
 
     ray = _connect_ray(args.ray_address)
@@ -473,7 +493,7 @@ def _actor_job(stack, worker, args, *, observe_attempts=False, backfill=False):
         def __init__(self, executable, job_id, job, payload_refs, timeout):
             super().__init__(
                 executable, job_id, job, ray.get(payload_refs[0]), timeout,
-                _worker_executable, _redact, backfill=backfill,
+                _worker_executable, _redact, backfill=backfill, dag=dag,
             )
 
     executor = worker_pool.RayActorExecutor(
@@ -482,7 +502,7 @@ def _actor_job(stack, worker, args, *, observe_attempts=False, backfill=False):
     stack.callback(executor.close)
     coordinator = worker
     if not backfill:
-        coordinator = worker_pool.ServeCoordinator(worker, executor.job_id)
+        coordinator = worker_pool.ServeCoordinator(worker, executor.job_id, dag=dag)
         stack.callback(coordinator.close)
     pool_size = args.concurrency if args.pool_size is None else args.pool_size
     capacity = int(ray.cluster_resources().get("CPU", 0))
@@ -684,18 +704,21 @@ class _BackfillCli:
                        receipt=self.receipts, payload=self.payload)
 
 
-class _LocalBackfillExecutor:
+class _LocalExecutor:
     """Run bounded subprocesses under the same coordination and retry loop as Ray."""
 
-    def __init__(self, worker, concurrency, timeout):
+    def __init__(self, worker, concurrency, timeout, *, backfill=False, report_failure=False):
         self._worker = worker
         self._pool = ThreadPoolExecutor(max_workers=concurrency)
         self._timeout = timeout
+        self._backfill = backfill
+        self._report_failure = report_failure
 
-    def submit(self, split_id, attempt_id):
+    def submit(self, split_id, attempt_id, *, stage_id=None):
         return self._pool.submit(
             _invoke_attempt, self._worker.local_executable, self._worker.job_path, split_id,
-            attempt_id, payload=self._worker.payload, timeout=self._timeout, backfill=True,
+            attempt_id, payload=self._worker.payload, timeout=self._timeout, backfill=self._backfill,
+            report_failure=self._report_failure, stage_id=stage_id,
         )
 
     def wait(self, handles, timeout):
@@ -707,8 +730,10 @@ class _LocalBackfillExecutor:
     def cancel(self, handle):
         if not handle.cancel():
             # _invoke reaps the child before its per-attempt timeout is reported.
-            with suppress(Exception):
-                handle.result()
+            try:
+                return handle.result()
+            except Exception as error:
+                return error
 
     def close(self):
         self._pool.shutdown(cancel_futures=True)
@@ -723,7 +748,7 @@ def _run_backfill(stack, args, payload):
     elif args.execution_mode == "task":
         executor = RayExecutor(worker, args.timeout, args.ray_address, confirm_stop=True, backfill=True)
     else:
-        executor = _LocalBackfillExecutor(worker, concurrency, args.timeout)
+        executor = _LocalExecutor(worker, concurrency, args.timeout, backfill=True)
         stack.callback(executor.close)
     return drive(worker, lambda: executor, timeout=args.timeout, concurrency=concurrency,
                  max_attempts=args.max_attempts, receipt_matches=worker.receipt_matches)
@@ -740,6 +765,8 @@ def main():
     for flag in _TABLE_FLAGS:
         parser.add_argument(flag, action="append", default=[])
     parser.add_argument("--job")
+    parser.add_argument("--dag", action="store_true", help="Plan and execute the SQL as a DAG")
+    parser.add_argument("--cleanup-intermediate-shuffle", action="store_true")
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--base-output-root", help="Replay the failed keys from this finalized stage")
     parser.add_argument("--batch-size", type=int, default=8192, help="Maximum replay source rows per split")
@@ -775,16 +802,30 @@ def main():
                 adaptive_increase_every=args.adaptive_increase_every,
             )
             backfill = args.backfill_dataset is not None
-            _validate_scheduler(
-                args.execution_mode, args.pool_size, limiter,
-                allow_local=backfill or args.base_output_root is not None, ray_address=args.ray_address,
-            )
+            if args.dag:
+                if __package__:
+                    from . import dag_driver
+                else:
+                    import dag_driver
+                if backfill or args.base_output_root is not None:
+                    raise ValueError("--dag applies only to SQL queries")
+                dag_driver.validate_dag_dispatch(
+                    args.execution_mode, args.pool_size, args.ray_address,
+                    args.max_attempts, args.cleanup_intermediate_shuffle,
+                )
+            else:
+                if args.cleanup_intermediate_shuffle:
+                    raise ValueError("--cleanup-intermediate-shuffle requires --dag")
+                _validate_scheduler(
+                    args.execution_mode, args.pool_size, limiter,
+                    allow_local=backfill or args.base_output_root is not None, ray_address=args.ray_address,
+                )
             if backfill:
                 if (args.job or args.row_key or args.base_output_root or limiter is not None
                         or any(getattr(args, flag[2:].replace("-", "_")) for flag in _TABLE_FLAGS)):
                     raise ValueError("--backfill-dataset uses a finalized stage and takes no stage planning options")
             elif args.base_output_root is None:
-                if not args.job:
+                if not args.job and not args.dag:
                     raise ValueError("--job is required when planning a stage")
                 list(_table_bindings(args.table, args.stage_table, args.stage_dlq_table,
                                      args.lance_table, args.paimon_table))
@@ -801,15 +842,20 @@ def main():
                 payload = _read_secrets_file(args.secrets_file)
             else:
                 payload = _inherited_payload()
-            manifest = (_run_backfill(stack, args, payload) if backfill
-                        else _run_stage(stack, args, payload, limiter))
-            if limiter is not None and limiter.observes_attempts:
-                manifest = {**manifest, "rate_limit_stats": limiter.stats}
+            if args.dag:
+                result = dag_driver.run_dag(stack, args, payload, limiter)
+                if limiter is not None and limiter.observes_attempts:
+                    result["manifest"]["rate_limit_stats"] = limiter.stats
+            else:
+                result = (_run_backfill(stack, args, payload) if backfill
+                          else _run_stage(stack, args, payload, limiter))
+                if limiter is not None and limiter.observes_attempts:
+                    result = {**result, "rate_limit_stats": limiter.stats}
         except ValueError as error:
             parser.error(_redact(str(error), {**_inherited_payload(), **payload}))
         except (OSError, RuntimeError, ImportError) as error:
             parser.exit(1, f"{_redact(str(error), {**_inherited_payload(), **payload})}\n")
-    print(json.dumps(manifest))
+    print(json.dumps(result))
 
 
 if __name__ == "__main__":

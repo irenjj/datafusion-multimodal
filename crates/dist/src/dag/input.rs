@@ -161,7 +161,7 @@ impl ExecutionPlan for DagInput {
     }
 }
 
-/// Internal task template binding. This payload is scoped to a local DAG.
+/// Resolve each template leaf by its unique producer stage ID.
 #[derive(Default, Debug)]
 pub(super) struct DagInputCodec(pub(super) BTreeMap<StageId, Arc<dyn ExecutionPlan>>);
 

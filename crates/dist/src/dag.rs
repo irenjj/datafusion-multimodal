@@ -2,9 +2,16 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+mod cleanup;
+mod executor;
 mod input;
+#[cfg(feature = "lake")]
+mod lake;
+mod metrics;
 mod planner;
+mod proto;
 mod runner;
+mod wire;
 
 use std::collections::BTreeMap;
 
@@ -16,8 +23,10 @@ use crate::DistExtensionRegistry;
 use crate::shuffle::ShuffleWriteOptions;
 use input::DagInput;
 
+pub use executor::{DagExecutor, DagStageResult, DagTask, DagTaskReceipt};
 pub use planner::plan_dag;
 pub use runner::{DagFaults, DagRunResult, LocalDagRunner};
+pub use wire::DagPlan;
 
 /// Zero-based, topologically ordered stage ID within one DAG.
 ///

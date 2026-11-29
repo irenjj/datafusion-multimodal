@@ -9,13 +9,14 @@ use datafusion::common::{Result, exec_datafusion_err, plan_datafusion_err, plan_
 #[cfg(feature = "lake")]
 use datafusion_dist::LanceBackfillJob;
 use datafusion_dist::{
-    LeaseConfig, LocalWorker, ParquetSplitSink, PreparedStage, ReplaySummary,
-    SplitMetrics, StageManifest,
+    DagTask, DagTaskReceipt, LeaseConfig, LocalWorker, ParquetSplitSink, PreparedStage,
+    ReplaySummary, SplitMetrics, StageManifest,
 };
 #[cfg(feature = "lake")]
 use datafusion_lake::backfill::BackfillReceipt;
 use serde::{Deserialize, Serialize};
 
+use super::dag::{DagJob, Finalized, LoadedDag};
 #[cfg(feature = "lake")]
 use super::job;
 use super::replay::{ReplayOptions, lease_config};
@@ -45,6 +46,28 @@ enum Request {
         receipt: Box<AttemptReceipt>,
     },
     FinalizeStage {
+        job_id: String,
+    },
+    LoadDag {
+        job_id: String,
+        job: Box<DagJob>,
+    },
+    StartDag {
+        job_id: String,
+    },
+    RunDagTask {
+        job_id: String,
+        task: DagTask,
+    },
+    CommitDagTask {
+        job_id: String,
+        receipt: Box<DagTaskReceipt>,
+    },
+    FinalizeDag {
+        job_id: String,
+        stage_id: usize,
+    },
+    CleanupDag {
         job_id: String,
     },
     ReplayDlq {
@@ -101,6 +124,8 @@ enum Response {
     Receipt(AttemptReceipt),
     Manifest(StageManifest),
     Replay(Box<ReplaySummary>),
+    DagTask(Box<DagTaskReceipt>),
+    DagStage(Box<Finalized>),
     #[cfg(feature = "lake")]
     BackfillJob(Box<LanceBackfillJob>),
     #[cfg(feature = "lake")]
@@ -160,6 +185,7 @@ impl LoadedJob {
 #[derive(Default)]
 struct Server {
     loaded: Option<LoadedJob>,
+    dag: Option<(String, LoadedDag)>,
     #[cfg(feature = "lake")]
     backfill: Option<(String, Box<LanceBackfillJob>)>,
 }
@@ -170,6 +196,14 @@ impl Server {
             .as_ref()
             .filter(|loaded| loaded.id == id)
             .ok_or_else(|| plan_datafusion_err!("No stage loaded for job_id"))
+    }
+
+    fn dag(&self, id: &str) -> Result<&LoadedDag> {
+        self.dag
+            .as_ref()
+            .filter(|(job_id, _)| job_id == id)
+            .map(|(_, dag)| dag)
+            .ok_or_else(|| plan_datafusion_err!("No DAG loaded for job_id"))
     }
 
     async fn handle(
@@ -223,6 +257,40 @@ impl Server {
                 let loaded = self.job(&job_id)?;
                 let manifest = loaded.sink.finalize_stage(&loaded.job.splits).await?;
                 Ok(Response::Manifest(manifest))
+            }
+            Request::LoadDag { job_id, job } => {
+                if self.dag.is_some() {
+                    return plan_err!("A DAG job is already loaded");
+                }
+                if job_id.trim().is_empty() {
+                    return plan_err!("job_id cannot be empty");
+                }
+                self.dag = Some((job_id, job.prepare()?));
+                Ok(Response::Ack)
+            }
+            Request::StartDag { job_id } => {
+                self.dag(&job_id)?.executor.start().await?;
+                Ok(Response::Ack)
+            }
+            Request::RunDagTask { job_id, task } => {
+                let receipt = self
+                    .dag(&job_id)?
+                    .executor
+                    .run_task(task, failure_metrics)
+                    .await?;
+                Ok(Response::DagTask(Box::new(receipt)))
+            }
+            Request::CommitDagTask { job_id, receipt } => {
+                self.dag(&job_id)?.executor.commit(*receipt).await?;
+                Ok(Response::Ack)
+            }
+            Request::FinalizeDag { job_id, stage_id } => {
+                let result = self.dag(&job_id)?.finalize(stage_id).await?;
+                Ok(Response::DagStage(Box::new(result)))
+            }
+            Request::CleanupDag { job_id } => {
+                self.dag(&job_id)?.executor.cleanup().await?;
+                Ok(Response::Ack)
             }
             Request::ReplayDlq {
                 options,
