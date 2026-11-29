@@ -426,3 +426,37 @@ jq -r '.artifacts[] | "\(.sha256)  \(.path)"' "ai-contract-$revision.json" | sha
 ```
 
 A failed command leaves its log and returns its exit code. A moved revision or an unexpected dirty tree prevents publication of a manifest. `--allow-dirty` marks local diagnostic evidence `source_dirty: true` if edits are present.
+
+## Shuffle and local DAG
+
+Run the generated-fixture suite with each feature combination.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --test shuffle_dag
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai --test shuffle_dag
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --all-features --test shuffle_dag
+```
+
+Each map attempt writes one create-only `attempts/split-<16hex>-attempt-<4hex>/shuffle.arrow`
+object. Its nonempty buckets contain independent Arrow IPC streams in bucket order.
+The sink spills encoded bucket bytes to local disk above the configured buffer budget.
+The separate single-PUT limit caps the assembled payload. The writer defaults to
+uncompressed IPC and checks the linked Arrow writer when LZ4 or Zstandard is selected.
+
+A coordinator verifies each accepted object's byte length and SHA-256 and publishes
+`SHUFFLE_MANIFEST.json` after all winners arrive. A worker verifies the manifest digest
+before decoding a read operator. Reduce streams verify the requested range checksum
+and row count. Empty ranges make zero requests. Ordered merges poll one stream per
+winner. The concurrency bound applies to range requests, and ordered merge cursors
+may retain fetched ranges while other streams advance.
+
+The local runner leases one output partition per task. Hash join reducers bind both
+matching buckets. Collect-left joins read a shared build materialization. When a join
+emits deferred build rows, a probe gather allows one task to finalize the visited
+build rows. The runner disables scan work stealing and detaches optimizer-pushed
+runtime filters whose producer state would otherwise span independently decoded tasks.
+
+A registered non-speculatable map operator gets its own stage with one attempt per
+task. Downstream retries use only committed manifests. Supply a fresh object-store
+prefix for each invocation. A create-only `DAG_RUN_STARTED` marker prevents a second
+invocation from re-executing a partially completed run under that prefix.
