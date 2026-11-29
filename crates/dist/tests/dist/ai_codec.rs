@@ -16,9 +16,11 @@ use datafusion::physical_plan::{
     ExecutionPlan, collect, empty::EmptyExec, filter::FilterExec,
 };
 use datafusion::prelude::{SessionConfig, SessionContext, col, lit};
-use datafusion_ai::ObjectStoreMediaResolver;
 use datafusion_ai::llm::{
     LlmExec, LlmProviderRegistry, MediaPlan, MockLlmBackend, TaskKind,
+};
+use datafusion_ai::{
+    ObjectStoreMediaResolver, session_context_with_ai, session_context_with_ai_config,
 };
 use datafusion_dist::{
     CommitOutcome, DistCodecs, DistExtensionRegistry, DistPhysicalCodec, LeaseConfig,
@@ -46,7 +48,7 @@ fn registry() -> Result<LlmProviderRegistry> {
 }
 
 fn session(registry: &LlmProviderRegistry) -> SessionContext {
-    SessionContext::new_with_config(
+    session_context_with_ai_config(
         SessionConfig::new()
             .with_target_partitions(1)
             .with_extension(Arc::new(registry.clone())),
@@ -104,7 +106,7 @@ async fn llm_splits_match_local_results_and_isolate_retry_metrics() -> Result<()
         &Field::new("answer", DataType::Utf8, true)
     );
     assert_plan_error(
-        &decode_stage_template_with_codecs(&stage, &SessionContext::new(), &codecs)
+        &decode_stage_template_with_codecs(&stage, &session_context_with_ai(), &codecs)
             .unwrap_err(),
         "Unknown llm provider 'offline'",
     );

@@ -5,7 +5,7 @@
 ## https://taplo.tamasfe.dev/configuration/file.html
 
 include = ["**/Cargo.toml"]
-exclude = ["target/*"]
+exclude = ["target/**", "submodules/**"]
 
 [formatting]
 # Align consecutive entries vertically.

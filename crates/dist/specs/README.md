@@ -69,18 +69,19 @@ Run from the workspace root with Java and the official
 Keep the JAR and TLC state directories outside the checkout.
 
 ```bash
-mkdir -p /home/renjj/df-ci-data/tools
+tla_tools="${XDG_CACHE_HOME:-$HOME/.cache}/tla-plus"
+mkdir -p "$tla_tools"
 curl -fL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar \
-  -o /home/renjj/df-ci-data/tools/tla2tools.jar
+  -o "$tla_tools/tla2tools.jar"
 
-java -XX:+UseParallelGC -cp /home/renjj/df-ci-data/tools/tla2tools.jar tlc2.TLC \
+java -XX:+UseParallelGC -cp "$tla_tools/tla2tools.jar" tlc2.TLC \
   -workers auto -noGenerateSpecTE -metadir /tmp/tlc-states-LeasedSplitQueue \
-  -config datafusion/dist/specs/LeasedSplitQueue.cfg \
-  datafusion/dist/specs/LeasedSplitQueue.tla
-java -XX:+UseParallelGC -cp /home/renjj/df-ci-data/tools/tla2tools.jar tlc2.TLC \
+  -config crates/dist/specs/LeasedSplitQueue.cfg \
+  crates/dist/specs/LeasedSplitQueue.tla
+java -XX:+UseParallelGC -cp "$tla_tools/tla2tools.jar" tlc2.TLC \
   -workers auto -noGenerateSpecTE -metadir /tmp/tlc-states-LeasedSplitQueueHardCap \
-  -config datafusion/dist/specs/LeasedSplitQueueHardCap.cfg \
-  datafusion/dist/specs/LeasedSplitQueue.tla
+  -config crates/dist/specs/LeasedSplitQueueHardCap.cfg \
+  crates/dist/specs/LeasedSplitQueue.tla
 ```
 
 ## Extension boundaries

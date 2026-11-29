@@ -21,6 +21,12 @@ mod sanitize;
 pub use checkpoint::{
     CheckpointOutputColumn, CheckpointableTarget, validate_checkpoint_target,
 };
+#[cfg(feature = "session")]
+pub use llm::{
+    LlmExtensionPlanner, SessionStateBuilderAiExt, llm_provider_registry,
+    session_context_with_ai, session_context_with_ai_config,
+    session_context_with_ai_registry,
+};
 #[cfg(feature = "runtime")]
 pub use media::ObjectStoreMediaResolver;
 pub use media::{MediaByteRange, MediaResolver, ResolvedMedia};
