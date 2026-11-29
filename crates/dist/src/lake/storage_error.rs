@@ -38,15 +38,22 @@ pub(super) fn storage_error(
     let Some(store_error) =
         sources().find_map(|source| source.downcast_ref::<StoreError>())
     else {
+        let root = error.find_root();
+        if s3 && let DataFusionError::Plan(message) = root {
+            return match sanitized_plan_reason(message) {
+                Some(reason) => {
+                    exec_datafusion_err!("{operation}{location}: Plan, {reason}")
+                }
+                None => exec_datafusion_err!("{operation}{location}: Plan"),
+            };
+        }
         let reason = if let Some(lance) = lance {
             lance_error_variant(lance)
         } else if sources().any(|source| source.is::<std::io::Error>()) {
             "IoError"
         } else {
-            match error.find_root() {
-                DataFusionError::Plan(message) if stale_lance_baseline(message) => {
-                    "Lance backfill baseline is stale"
-                }
+            match root {
+                DataFusionError::Plan(_) => "Plan",
                 DataFusionError::Execution(message)
                     if message.starts_with(
                         "Lance backfill winner size or checksum differs at ",
@@ -61,7 +68,6 @@ pub(super) fn storage_error(
                     "Lance backfill winner row count differs"
                 }
                 DataFusionError::External(_) => "External",
-                DataFusionError::Plan(_) => "Plan",
                 DataFusionError::Execution(_) => "Execution",
                 DataFusionError::NotImplemented(_) => "NotImplemented",
                 DataFusionError::ArrowError(..) => "ArrowError",
@@ -103,14 +109,75 @@ pub(super) fn storage_error(
     exec_datafusion_err!("{operation}{location}: {reason}")
 }
 
+fn sanitized_plan_reason(message: &str) -> Option<&str> {
+    if message.trim().is_empty()
+        || message.len() > 256
+        || !message.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || b" _.,:;()'\"-=<>/*+%?".contains(&byte)
+        })
+        || message.contains("//")
+        || message
+            .as_bytes()
+            .windows(3)
+            .any(|bytes| bytes[0] == b'%' && bytes[1..].iter().all(u8::is_ascii_hexdigit))
+    {
+        return None;
+    }
+
+    let has_url_scheme = message.split_inclusive(':').any(|prefix| {
+        prefix.strip_suffix(':').is_some_and(|prefix| {
+            prefix
+                .rsplit(|ch: char| {
+                    !ch.is_ascii_alphanumeric() && !matches!(ch, '+' | '-' | '.')
+                })
+                .next()
+                .is_some_and(|token| {
+                    token
+                        .as_bytes()
+                        .first()
+                        .is_some_and(u8::is_ascii_alphabetic)
+                })
+        })
+    });
+    let lower = message.to_ascii_lowercase();
+    if has_url_scheme
+        || [
+            "signature",
+            "credential",
+            "token",
+            "secret",
+            "password",
+            "authorization",
+            "x-amz-",
+            "access key",
+            "access_key",
+            "accesskey",
+            "api key",
+            "api_key",
+            "api-key",
+            "apikey",
+            "bearer",
+        ]
+        .iter()
+        .any(|keyword| lower.contains(keyword))
+    {
+        return None;
+    }
+
+    // Preserve the existing stable diagnostic for the numeric Lance conflict.
+    Some(if stale_lance_baseline(message) {
+        "Lance backfill baseline is stale"
+    } else {
+        message
+    })
+}
+
 fn stale_lance_baseline(message: &str) -> bool {
     message
         .strip_prefix("Lance backfill baseline ")
         .and_then(|message| message.split_once(" is stale. Latest version is "))
         .is_some_and(|(base, latest)| {
-            let latest = latest.split(DataFusionError::BACK_TRACE_SEP).next();
-            base.parse::<u64>().is_ok()
-                && latest.is_some_and(|v| v.parse::<u64>().is_ok())
+            base.parse::<u64>().is_ok() && latest.parse::<u64>().is_ok()
         })
 }
 
@@ -256,6 +323,76 @@ mod tests {
     const TEST_DATASET_URI: &str = "s3://fixture/source%20data.lance";
     const COPY_FRAGMENT: &str = "Write Lance backfill fragment 3 with copy-if-not-exists";
     const GATEWAY_ECHO: &str = "http://10.1.2.3:9000/fixture/source?uploadId=abc&X-Amz-Signature=deadbeef&X-Amz-Security-Token=fake-token Authorization: Credential=fake-key Signature=fake-signature";
+
+    #[test]
+    fn s3_plan_preserves_validated_reasons() {
+        let uri = Url::parse(TEST_DATASET_URI).unwrap();
+        for reason in [
+            "Backfill column \"x\" already exists",
+            "Lance backfill source snapshot is stale",
+            "Lance backfill baseline 7 is stale. Latest version is 8",
+        ] {
+            let expected = if reason.starts_with("Lance backfill baseline") {
+                "Lance backfill baseline is stale"
+            } else {
+                reason
+            };
+            let error = DataFusionError::Plan(reason.into()).context(GATEWAY_ECHO);
+            let message = storage_error(&uri, "Publish", error).to_string();
+            assert!(
+                message.ends_with(&format!("Publish at {uri}: Plan, {expected}")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn s3_plan_reason_uses_the_root_through_a_lance_error() {
+        let uri = Url::parse(TEST_DATASET_URI).unwrap();
+        let reason = "Lance backfill source snapshot is stale";
+        let cause = DataFusionError::Plan(reason.into());
+        let error =
+            DataFusionError::External(Box::new(lance::Error::io_source(Box::new(cause))));
+        assert!(matches!(error.find_root(), DataFusionError::Plan(_)));
+        let message = storage_error(&uri, "Publish", error).to_string();
+        assert!(
+            message.ends_with(&format!("Publish at {uri}: Plan, {reason}")),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn s3_plan_drops_the_entire_reason_if_any_part_is_unsafe() {
+        let uri = Url::parse(TEST_DATASET_URI).unwrap();
+        for reason in [
+            "Dataset s3://private-bucket/example.lance".into(),
+            GATEWAY_ECHO.into(),
+            "Endpoint http://10.1.2.3:9000".into(),
+            "X-Amz-Signature=deadbeef".into(),
+            "CrEdEnTiAl=fake-key".into(),
+            "Password=fake-pw".into(),
+            "Secret=fake-secret".into(),
+            "TOKEN=fake-token".into(),
+            "Authorization fake-auth".into(),
+            "X-Amz-Date=fake-date".into(),
+            "Contact mailto:private.example".into(),
+            "Uri custom+v1.2:private-endpoint".into(),
+            "Uri http%3A%2F%2Fprivate.example".into(),
+            "Uri //private.example/path".into(),
+            "User me@private.example".into(),
+            "Plan\nprivate-stack".into(),
+            "Plan\tprivate-stack".into(),
+            "Plan café".into(),
+            format!("Plan {}", "x".repeat(252)),
+        ] {
+            let error = DataFusionError::Plan(reason);
+            let message = storage_error(&uri, "Publish", error).to_string();
+            assert!(
+                message.ends_with(&format!("Publish at {uri}: Plan")),
+                "{message}"
+            );
+        }
+    }
 
     #[test]
     fn s3_copy_failure_retains_only_status_and_validated_error_code() {

@@ -192,7 +192,15 @@ fn gc_stage_rejects_invalid_artifacts_before_deleting() -> Result<()> {
         &format!("stages/{}/STAGE_MANIFEST.json", "e".repeat(64)),
         b"other manifest",
     )?;
-    refuse("Multiple finalized stages")?;
+    let output = gc(&root, false)?;
+    assert!(!output.status.success(), "{output:?}");
+    let detail = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        detail.contains("Invalid stage manifest")
+            && detail.contains(&format!("stages/{}", "e".repeat(64))),
+        "{detail}"
+    );
+    assert!(orphan.exists());
     Ok(())
 }
 
@@ -226,5 +234,158 @@ fn gc_stage_rejects_local_symlink_escape_before_deleting() -> Result<()> {
     assert!(String::from_utf8_lossy(&output.stderr).contains("symlinks"));
     assert_eq!(fs::read(outside)?, b"outside");
     assert!(regular.exists());
+    Ok(())
+}
+
+async fn local_shuffle_stage(stage: &Path) -> Result<Value> {
+    use datafusion::object_store::{local::LocalFileSystem, path::Path as StorePath};
+    use datafusion::physical_plan::{Partitioning, stream::RecordBatchStreamAdapter};
+    use datafusion_dist::{
+        ConsolidatedShuffleSink, ShuffleStageCoordinator, ShuffleWriteOptions,
+    };
+
+    let store = Arc::new(LocalFileSystem::new());
+    let root = StorePath::from_absolute_path(stage)?;
+    let batch = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from_iter_values(0..192)) as _,
+    )])?;
+    let schema = batch.schema();
+    let distribution = Partitioning::UnknownPartitioning(1);
+    let sink = ConsolidatedShuffleSink::try_new(
+        store.clone(),
+        root.clone(),
+        schema.clone(),
+        distribution.clone(),
+        ShuffleWriteOptions {
+            max_segment_bytes: 512,
+            ..Default::default()
+        },
+    )?;
+    let mut coordinator = ShuffleStageCoordinator::try_new(
+        store,
+        root,
+        "b".repeat(64),
+        schema.clone(),
+        &distribution,
+        [0],
+        None,
+    )?;
+    let input = Box::pin(RecordBatchStreamAdapter::new(
+        schema,
+        futures::stream::iter([Ok(batch)]),
+    ));
+    assert!(coordinator.submit(sink.write(0, 0, input).await?).await?);
+    coordinator.publish().await?;
+    Ok(serde_json::from_slice(&fs::read(
+        stage.join("SHUFFLE_MANIFEST.json"),
+    )?)?)
+}
+
+#[tokio::test]
+async fn gc_stage_cli_cleans_a_local_mixed_dag_root() -> Result<()> {
+    let dir = tempdir()?;
+    let root = dir.path().join("dag");
+    let (parquet, _) = finalized(&root, &dir.path().join("input"))?;
+    let map = root.join("stage-0000000000000001");
+    fs::create_dir_all(&map)?;
+    let manifest = local_shuffle_stage(&map).await?;
+    let winner = map.join(
+        manifest["winners"][0]["segments"][1]["object_path"]
+            .as_str()
+            .unwrap(),
+    );
+    let winner_bytes = fs::read(&winner)?;
+    let parquet_orphan = write(
+        &parquet,
+        "attempts/split-0000000000000000-attempt-0001/data.parquet",
+        b"partial",
+    )?;
+    let shuffle_orphan = write(
+        &map,
+        "attempts/split-0000000000000000-attempt-0001/shuffle-0000.arrow",
+        b"partial",
+    )?;
+    let preserved = [
+        write(
+            &map,
+            "attempts/split-0000000000000000-attempt-0001/shuffle-not-a-segment.arrow",
+            b"keep",
+        )?,
+        write(
+            &root,
+            "unpublished/attempts/split-0000000000000000-attempt-0001/shuffle.arrow",
+            b"keep",
+        )?,
+        write(&root, "_replay/SHUFFLE_MANIFEST.json", b"keep")?,
+    ];
+
+    let dry: Value = serde_json::from_slice(&successful(gc(&root, true)?))?;
+    assert_eq!(dry["stage_count"], 2);
+    assert_eq!(dry["candidate_objects"], 2);
+    assert_eq!(dry["deleted_objects"], 0);
+    assert!(parquet_orphan.exists() && shuffle_orphan.exists());
+    let swept: Value = serde_json::from_slice(&successful(gc(&root, false)?))?;
+    assert_eq!(swept["deleted_objects"], 2);
+    assert_eq!(swept["skipped"], 1);
+    assert!(!parquet_orphan.exists() && !shuffle_orphan.exists());
+    assert_eq!(fs::read(winner)?, winner_bytes);
+    assert!(preserved.iter().all(|path| path.exists()));
+    let rerun: Value = serde_json::from_slice(&successful(gc(&map, false)?))?;
+    assert_eq!(rerun["stage_count"], 1);
+    assert_eq!(rerun["deleted_objects"], 0);
+    assert_eq!(
+        query_stage(&root, "SELECT id FROM data ORDER BY id")?,
+        [json!({"id": 7}), json!({"id": 11})]
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn gc_stage_rejects_local_shuffle_symlinks_before_deleting() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempdir()?;
+    let root = dir.path().join("dag");
+    let stage = root.join("stage-0000000000000000");
+    fs::create_dir_all(&stage)?;
+    local_shuffle_stage(&stage).await?;
+    let orphan = write(
+        &stage,
+        "attempts/split-0000000000000000-attempt-0001/shuffle-0000.arrow",
+        b"partial",
+    )?;
+    let outside = write(dir.path(), "elsewhere/shuffle-0000.arrow", b"outside")?;
+    let linked = stage.join("attempts/split-0000000000000000-attempt-0002");
+    let refuse = || -> Result<()> {
+        let output = gc(&root, false)?;
+        assert!(!output.status.success(), "{output:?}");
+        let detail = String::from_utf8_lossy(&output.stderr);
+        assert!(detail.contains("symlinks"), "{detail}");
+        assert_eq!(fs::read(&outside)?, b"outside");
+        assert!(orphan.exists());
+        Ok(())
+    };
+
+    symlink(outside.parent().unwrap(), &linked)?;
+    refuse()?;
+    fs::remove_file(&linked)?;
+    fs::create_dir(&linked)?;
+    symlink(&outside, linked.join("shuffle-0000.arrow"))?;
+    refuse()?;
+    fs::remove_file(linked.join("shuffle-0000.arrow"))?;
+
+    let outside_stage = dir.path().join("outside-stage");
+    fs::create_dir(&outside_stage)?;
+    local_shuffle_stage(&outside_stage).await?;
+    let outside_orphan = write(
+        &outside_stage,
+        "attempts/split-0000000000000000-attempt-0001/shuffle-0000.arrow",
+        b"outside",
+    )?;
+    symlink(outside_stage, root.join("stage-0000000000000001"))?;
+    refuse()?;
+    assert_eq!(fs::read(outside_orphan)?, b"outside");
     Ok(())
 }

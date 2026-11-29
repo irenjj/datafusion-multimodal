@@ -63,3 +63,10 @@ membership, conditional writes, range integrity and request bounds, manifest
 publication, physical codec transport, and SQL differential execution. The
 `ai` lane adds inference-count checks after aggregate and broadcast-probe retries.
 See [shuffle and local DAG verification](VERIFICATION.md#shuffle-and-local-dag).
+
+`shuffle_dag` covers an IPC batch crossing the default 64 MiB segment boundary,
+shared segment objects, empty buckets, v1 compatibility, segment retries and
+corruption detected before a limited read emits data. The Dist library and
+`worker` GC cases cover mixed-stage validation before deletion, canonical orphan
+names, winner and replay preservation, symlink refusal and repeated GC. The
+`lake` feature adds S3 `Plan` reason allowlist and redaction checks.

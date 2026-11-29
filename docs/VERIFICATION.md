@@ -550,18 +550,58 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai -
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --all-features --test shuffle_dag
 ```
 
-Each map attempt writes one create-only `attempts/split-<16hex>-attempt-<4hex>/shuffle.arrow`
-object. Its nonempty buckets contain independent Arrow IPC streams in bucket order.
-The sink spills encoded bucket bytes to local disk above the configured buffer budget.
-The separate single-PUT limit caps the assembled payload. The writer defaults to
-uncompressed IPC and checks the linked Arrow writer when LZ4 or Zstandard is selected.
+### Segmented shuffle
 
-A coordinator verifies each accepted object's byte length and SHA-256 and publishes
-`SHUFFLE_MANIFEST.json` after all winners arrive. A worker verifies the manifest digest
-before decoding a read operator. Reduce streams verify the requested range checksum
-and row count. Empty ranges make zero requests. Ordered merges poll one stream per
-winner. The concurrency bound applies to range requests, and ordered merge cursors
-may retain fetched ranges while other streams advance.
+Each map attempt concatenates its nonempty Arrow IPC bucket streams in bucket order.
+`ShuffleWriteOptions::max_segment_bytes` defaults to 64 MiB and accepts 512 bytes
+through 5 GiB. `max_put_bytes` caps each payload and defaults to 128 MiB. A PUT cap
+below 512 bytes permits one object per attempt. Larger attempts use up to 65,536
+objects in `attempts/split-<16hex>-attempt-<4hex>/shuffle-<4hex>.arrow`. An attempt
+that fits in one PUT writes `shuffle.arrow`, including a zero-byte attempt.
+The sink spills encoded buckets above `buffer_bytes` and assembles at most one
+segment payload at a time. Every object uses a single create-only PUT and an
+identical retry verifies the existing bytes. A failed PUT can leave earlier segments
+to be retried or collected. The sink returns a checkpoint only after every PUT succeeds.
+
+The coordinator verifies the length and SHA-256 of each accepted object and
+publishes `SHUFFLE_MANIFEST.json` after all winners arrive. New manifests with one
+object per winner use v1. A manifest with segmented winners uses v2 and can also
+reference v1 checkpoints. A segmented checkpoint records ordered objects and each
+bucket's ordered slices, with slice offsets relative to their objects and the row
+count on the last slice. Both the bucket and its slices carry checksums.
+
+A worker authenticates the manifest digest and checks the object's size, the
+requested bytes and the bucket checksum. It presents the slices in order to Arrow
+IPC so a message can span storage objects. IPC metadata row totals are checked
+before emitting the first batch. Empty buckets make zero range requests. The HTTP
+request concurrency bound applies across readers, and a cursor can retain the
+fetched slices for its bucket while other streams advance.
+
+### Shuffle and DAG garbage collection
+
+`gc-stage --output-root <root> [--dry-run]` accepts a finalized stage or a run
+containing stages as immediate children or under `stages/<fingerprint>/`. Exactly
+one `STAGE_MANIFEST.json` or `SHUFFLE_MANIFEST.json` identifies each finalized stage.
+GC validates all discovered stages and checks local paths for symlink escapes
+before deletion starts. Parquet stages collect `data.parquet` and `dlq.parquet`
+orphan attempt objects. Shuffle stages also collect `shuffle.arrow` and canonical
+`shuffle-<4hex>.arrow` orphan attempt objects. Winners, manifests, markers and
+`_replay/` are preserved. GC skips unknown names, noncanonical attempt IDs and
+nested attempt files. After deletion, GC reads back Parquet outputs and
+authenticates the shuffle manifest it validated during preflight.
+
+The report includes `stage_count`. Counts and byte totals cover all processed stages.
+Candidate paths are relative to the stage for single-stage runs and relative to
+the supplied root for runs that process multiple stages.
+
+### Lake plan errors for S3
+
+Dist reports validated DataFusion `Plan` reasons on S3 datasets with the operation
+and dataset path. The reason must fit the 256-byte ASCII allowlist and pass checks
+for URL schemes, encoded URL components and credential markers. Unsafe reasons
+return the `Plan` category alone.
+
+### Local DAG execution
 
 The local runner leases one output partition per task. Hash join reducers bind both
 matching buckets. Collect-left joins read a shared build materialization. When a join

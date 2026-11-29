@@ -59,7 +59,8 @@ pub use scheduler::{
 pub use shuffle::{
     BroadcastReadCodec, BroadcastStageExec, ConsolidatedShuffleSink, ShuffleCompression,
     ShuffleManifest, ShuffleManifestRef, ShufflePartitionExec, ShufflePartitionRange,
-    ShufflePartitioning, ShuffleReadCodec, ShuffleSplitCheckpoint,
-    ShuffleStageCoordinator, ShuffleStageReader, ShuffleWriteOptions,
+    ShufflePartitionSlice, ShufflePartitioning, ShuffleReadCodec, ShuffleSegment,
+    ShuffleSplitCheckpoint, ShuffleStageCoordinator, ShuffleStageReader,
+    ShuffleWriteOptions,
 };
 pub use sink::{AttemptArtifact, ParquetSplitSink, SinkOptions, StageManifest};

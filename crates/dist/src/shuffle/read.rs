@@ -4,10 +4,12 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Formatter};
-use std::io::Cursor;
+use std::io::{self, Read};
+use std::ops::Range;
 use std::sync::Arc;
 
 use datafusion::arrow::array::RecordBatch;
+use datafusion::arrow::buffer::Buffer;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::ipc::reader::StreamReader;
 use datafusion::arrow::ipc::{MessageHeader, root_as_message};
@@ -31,9 +33,10 @@ use datafusion_proto::physical_plan::{
 use datafusion_proto::protobuf::PhysicalSortExprNode;
 use futures::{StreamExt, TryStreamExt, stream};
 use object_store::path::Path;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{GetOptions, ObjectStore, ObjectStoreExt};
 use prost::Message;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
 use super::{
@@ -80,12 +83,8 @@ impl ShuffleStageReader {
         if checksum(&bytes) != reference.sha256 {
             return exec_err!("Shuffle manifest checksum does not match at {path}");
         }
-        let manifest: ShuffleManifest =
-            serde_json::from_slice(&bytes).map_err(|error| {
-                exec_datafusion_err!("Invalid shuffle manifest at {path}: {error}")
-            })?;
-        manifest.validate()?;
-        let stage_root = Path::from_iter(path.parts().take(path.parts().count() - 1));
+        let manifest = ShuffleManifest::decode(&path, &bytes)?;
+        let stage_root = path.parent().expect("shuffle manifest has a filename");
         Ok(Self {
             store,
             reference,
@@ -156,30 +155,62 @@ impl ShuffleStageReader {
         winner: &ShuffleSplitCheckpoint,
         partition: usize,
     ) -> Result<impl Iterator<Item = Result<RecordBatch>> + Send + use<>> {
-        let segment = &winner.partitions[partition];
-        let path = stage_path(&self.stage_root, &winner.object_path);
-        let permit = self.permits.acquire().await.map_err(|error| {
-            exec_datafusion_err!("Shuffle range concurrency limiter closed: {error}")
-        })?;
-        let bytes = self
-            .store
-            .get_range(&path, segment.offset..segment.offset + segment.len)
-            .await?;
-        drop(permit);
-        if bytes.len() as u64 != segment.len || checksum(&bytes) != segment.sha256 {
-            return exec_err!(
-                "Shuffle range length or checksum does not match at {path} partition {partition}"
+        let range = &winner.partitions[partition];
+        let relative = winner
+            .segments
+            .first()
+            .map_or(winner.object_path.as_str(), |segment| {
+                segment.object_path.as_str()
+            });
+        let path = stage_path(&self.stage_root, relative);
+        let mut buffers = Vec::with_capacity(range.slices.len().max(1));
+        if winner.segments.is_empty() {
+            buffers.push(
+                self.fetch_range(
+                    &path,
+                    range.offset..range.offset + range.len,
+                    winner.total_len,
+                    &range.sha256,
+                    partition,
+                )
+                .await?,
             );
+        } else {
+            let mut hash = Sha256::new();
+            for slice in &range.slices {
+                let object = &winner.segments[slice.segment_idx];
+                let object_path = stage_path(&self.stage_root, &object.object_path);
+                let bytes = self
+                    .fetch_range(
+                        &object_path,
+                        slice.offset..slice.offset + slice.len,
+                        object.len,
+                        &slice.sha256,
+                        partition,
+                    )
+                    .await?;
+                hash.update(bytes.as_slice());
+                buffers.push(bytes);
+            }
+            if hex::encode(hash.finalize()) != range.sha256 {
+                return exec_err!(
+                    "Shuffle bucket checksum does not match at {path} partition {partition}"
+                );
+            }
         }
-        check_ipc_rows(&bytes, segment.rows)?;
-        let mut stream = StreamReader::try_new(Cursor::new(bytes), None)?;
+        let bytes = IpcBytes {
+            buffers: buffers.into(),
+            ..Default::default()
+        };
+        check_ipc_rows(bytes.clone(), range.len, range.rows)?;
+        let mut stream = StreamReader::try_new(bytes, None)?;
         if stream.schema() != self.manifest.schema {
             return exec_err!(
                 "Shuffle IPC schema mismatch at {path} partition {partition}"
             );
         }
-        let mut remaining = segment.rows;
-        let len = segment.len;
+        let mut remaining = range.rows;
+        let len = range.len;
         let mut finished = false;
         Ok(std::iter::from_fn(move || {
             if finished {
@@ -196,7 +227,7 @@ impl ShuffleStageReader {
                     )
                 }
                 Some(Err(error)) => Err(error.into()),
-                None if remaining != 0 || stream.get_ref().position() != len => {
+                None if remaining != 0 || stream.get_ref().position != len => {
                     exec_err!(
                         "Shuffle IPC row count or stream length mismatch at {path} partition {partition}"
                     )
@@ -210,18 +241,105 @@ impl ShuffleStageReader {
             Some(result)
         }))
     }
+
+    async fn fetch_range(
+        &self,
+        path: &Path,
+        bytes: Range<u64>,
+        object_len: u64,
+        sha256: &str,
+        partition: usize,
+    ) -> Result<Buffer> {
+        let len = bytes.end - bytes.start;
+        let permit = self.permits.acquire().await.map_err(|error| {
+            exec_datafusion_err!("Shuffle range concurrency limiter closed: {error}")
+        })?;
+        let options = GetOptions::new().with_range(Some(bytes.clone()));
+        let result = self.store.get_opts(path, options).await?;
+        if result.meta.location != *path
+            || result.meta.size != object_len
+            || result.range != bytes
+        {
+            return exec_err!(
+                "Shuffle object or range length does not match at {path} partition {partition}"
+            );
+        }
+        let bytes = result.bytes().await?;
+        drop(permit);
+        if bytes.len() as u64 != len || checksum(&bytes) != sha256 {
+            return exec_err!(
+                "Shuffle range length or checksum does not match at {path} partition {partition}"
+            );
+        }
+        Ok(bytes.into())
+    }
+}
+
+// Present the verified slices as one byte stream. IPC readers can read across a
+// slice boundary without allocating another copy of the full bucket.
+#[derive(Clone, Default)]
+struct IpcBytes {
+    buffers: Arc<[Buffer]>,
+    index: usize,
+    offset: usize,
+    position: u64,
+}
+
+impl IpcBytes {
+    fn available(&self) -> &[u8] {
+        self.buffers
+            .get(self.index)
+            .map_or(&[], |buffer| &buffer[self.offset..])
+    }
+
+    fn advance(&mut self, count: usize) {
+        self.offset += count;
+        self.position += count as u64;
+        if self
+            .buffers
+            .get(self.index)
+            .is_some_and(|current| self.offset == current.len())
+        {
+            self.index += 1;
+            self.offset = 0;
+        }
+    }
+
+    fn skip_body(&mut self, mut len: u64) -> Result<()> {
+        while len != 0 {
+            let count = len.min(self.available().len() as u64) as usize;
+            if count == 0 {
+                return exec_err!("Truncated shuffle IPC message body");
+            }
+            self.advance(count);
+            len -= count as u64;
+        }
+        Ok(())
+    }
+}
+
+impl Read for IpcBytes {
+    fn read(&mut self, output: &mut [u8]) -> io::Result<usize> {
+        let bytes = self.available();
+        let count = bytes.len().min(output.len());
+        output[..count].copy_from_slice(&bytes[..count]);
+        self.advance(count);
+        Ok(count)
+    }
 }
 
 // Check row counts from IPC message metadata before emitting anything, including
 // when SortPreservingMerge stops polling a matched range after reaching Top-K.
-fn check_ipc_rows(mut bytes: &[u8], expected: u64) -> Result<()> {
+fn check_ipc_rows(mut bytes: IpcBytes, total_len: u64, expected: u64) -> Result<()> {
     let mut rows = 0_u64;
+    let mut metadata = Vec::new();
     loop {
-        let Some((prefix, rest)) = bytes.split_first_chunk::<8>() else {
-            return exec_err!("Truncated shuffle IPC message prefix");
-        };
-        if prefix == &IPC_END {
-            if !rest.is_empty() || rows != expected {
+        let mut prefix = [0; 8];
+        bytes
+            .read_exact(&mut prefix)
+            .map_err(|_| exec_datafusion_err!("Truncated shuffle IPC message prefix"))?;
+        if prefix == IPC_END {
+            if bytes.position != total_len || rows != expected {
                 return exec_err!(
                     "Shuffle IPC row count or stream length mismatch, expected {expected} rows, found {rows}"
                 );
@@ -233,10 +351,17 @@ fn check_ipc_rows(mut bytes: &[u8], expected: u64) -> Result<()> {
         }
         let len =
             u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]) as usize;
-        let (metadata, rest) = rest
-            .split_at_checked(len)
-            .ok_or_else(|| exec_datafusion_err!("Truncated shuffle IPC metadata"))?;
-        let message = root_as_message(metadata).map_err(|error| {
+        if len as u64 > total_len - bytes.position {
+            return exec_err!("Truncated shuffle IPC metadata");
+        }
+        metadata
+            .try_reserve(len.saturating_sub(metadata.len()))
+            .map_err(|error| {
+                exec_datafusion_err!("Cannot allocate shuffle IPC metadata: {error}")
+            })?;
+        metadata.resize(len, 0);
+        bytes.read_exact(&mut metadata)?;
+        let message = root_as_message(&metadata).map_err(|error| {
             exec_datafusion_err!("Invalid shuffle IPC metadata: {error}")
         })?;
         if message.header_type() == MessageHeader::RecordBatch {
@@ -250,11 +375,10 @@ fn check_ipc_rows(mut bytes: &[u8], expected: u64) -> Result<()> {
                 .checked_add(count)
                 .ok_or_else(|| exec_datafusion_err!("Shuffle IPC row count overflow"))?;
         }
-        let body = usize::try_from(message.bodyLength())
-            .ok()
-            .and_then(|len| rest.get(len..))
-            .ok_or_else(|| exec_datafusion_err!("Truncated shuffle IPC message body"))?;
-        bytes = body;
+        let body = u64::try_from(message.bodyLength()).map_err(|_| {
+            exec_datafusion_err!("Invalid shuffle IPC message body length")
+        })?;
+        bytes.skip_body(body)?;
     }
 }
 
