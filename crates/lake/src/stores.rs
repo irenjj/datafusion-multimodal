@@ -50,13 +50,13 @@ pub(crate) fn dataset_url(uri: &str, operation: &str) -> Result<Url> {
 #[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct LakeObjectStores {
-    schemes: HashMap<String, Arc<SchemeStores>>,
+    bindings: StorageBindings<Store>,
 }
 
 impl fmt::Debug for LakeObjectStores {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LakeObjectStores")
-            .field("schemes", &self.schemes.keys())
+            .field("schemes", &self.bindings.schemes.keys())
             .finish_non_exhaustive()
     }
 }
@@ -80,33 +80,8 @@ impl LakeObjectStores {
         prefix_or_url: &str,
         store: Arc<dyn ObjectStore>,
     ) -> Result<()> {
-        let scheme = prefix_or_url.strip_suffix("://").unwrap_or(prefix_or_url);
-        if scheme
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphabetic)
-            && scheme.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
-            })
-        {
-            Arc::make_mut(self.schemes.entry(scheme.to_ascii_lowercase()).or_default())
-                .scheme_store = Some(store);
-        } else {
-            let invalid_prefix = || {
-                plan_datafusion_err!(
-                    "Lake object store binding requires a scheme or a credential-free URL prefix with a valid object key"
-                )
-            };
-            let url = Url::parse(prefix_or_url).map_err(|_| invalid_prefix())?;
-            let prefix = ScopedPrefix {
-                authority: url.authority().to_owned(),
-                path: binding_path(&url).ok_or_else(invalid_prefix)?,
-            };
-            Arc::make_mut(self.schemes.entry(url.scheme().to_owned()).or_default())
-                .prefixes
-                .insert(prefix, store);
-        }
-        Ok(())
+        self.bindings
+            .register(prefix_or_url, store, "Lake object store")
     }
 
     /// Resolve the most specific matching URL prefix, then the scheme binding.
@@ -118,24 +93,19 @@ impl LakeObjectStores {
     /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
     #[doc(hidden)]
     pub fn resolve(&self, url: &Url) -> Option<Arc<dyn ObjectStore>> {
-        self.schemes
-            .get(url.scheme())?
+        self.bindings
             .resolve(url)
             .map(|(_, store)| Arc::clone(store))
     }
 
     pub(crate) fn matches_uri(&self, uri: &str) -> bool {
-        !self.schemes.is_empty()
-            && uri_to_url(uri).is_ok_and(|url| {
-                self.schemes
-                    .get(url.scheme())
-                    .is_some_and(|stores| stores.resolve(&url).is_some())
-            })
+        !self.bindings.is_empty()
+            && uri_to_url(uri).is_ok_and(|url| self.bindings.resolve(&url).is_some())
     }
 
     pub(crate) fn lance_builder(&self, uri: &str) -> DatasetBuilder {
         let builder = DatasetBuilder::from_uri(uri);
-        if self.schemes.is_empty() {
+        if self.bindings.is_empty() {
             return builder;
         }
         let session = Session::default();
@@ -145,7 +115,7 @@ impl LakeObjectStores {
 
     pub(crate) fn lance_table_builder(&self, uri: &Url) -> TableBuilder {
         let builder = TableBuilder::from_uri(uri.as_str());
-        if self.schemes.is_empty() {
+        if self.bindings.is_empty() {
             return builder;
         }
         let session = TableSession::default();
@@ -154,7 +124,7 @@ impl LakeObjectStores {
     }
 
     fn install_providers(&self, registry: &ObjectStoreRegistry) {
-        for (scheme, stores) in &self.schemes {
+        for (scheme, stores) in &self.bindings.schemes {
             let fallback = registry.get_provider(scheme);
             registry.insert(
                 scheme,
@@ -167,10 +137,79 @@ impl LakeObjectStores {
     }
 }
 
-#[derive(Clone, Default)]
-struct SchemeStores {
-    scheme_store: Option<Store>,
-    prefixes: HashMap<ScopedPrefix, Store>,
+#[derive(Clone)]
+pub(crate) struct StorageBindings<T> {
+    schemes: HashMap<String, Arc<SchemeBindings<T>>>,
+}
+
+impl<T> Default for StorageBindings<T> {
+    fn default() -> Self {
+        Self {
+            schemes: HashMap::new(),
+        }
+    }
+}
+
+impl<T: Clone> StorageBindings<T> {
+    pub(crate) fn register(
+        &mut self,
+        prefix_or_url: &str,
+        value: T,
+        label: &str,
+    ) -> Result<()> {
+        let scheme = prefix_or_url.strip_suffix("://").unwrap_or(prefix_or_url);
+        if scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && scheme.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.')
+            })
+        {
+            Arc::make_mut(self.schemes.entry(scheme.to_ascii_lowercase()).or_default())
+                .scheme_binding = Some(value);
+        } else {
+            let invalid_prefix = || {
+                plan_datafusion_err!(
+                    "{label} binding requires a scheme or a credential-free URL prefix with a valid object key"
+                )
+            };
+            let url = Url::parse(prefix_or_url).map_err(|_| invalid_prefix())?;
+            let prefix = ScopedPrefix {
+                authority: url.authority().to_owned(),
+                path: binding_path(&url).ok_or_else(invalid_prefix)?,
+            };
+            Arc::make_mut(self.schemes.entry(url.scheme().to_owned()).or_default())
+                .prefixes
+                .insert(prefix, value);
+        }
+        Ok(())
+    }
+}
+
+impl<T> StorageBindings<T> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.schemes.is_empty()
+    }
+
+    pub(crate) fn resolve(&self, url: &Url) -> Option<(&str, &T)> {
+        self.schemes.get(url.scheme())?.resolve(url)
+    }
+}
+
+#[derive(Clone)]
+struct SchemeBindings<T> {
+    scheme_binding: Option<T>,
+    prefixes: HashMap<ScopedPrefix, T>,
+}
+
+impl<T> Default for SchemeBindings<T> {
+    fn default() -> Self {
+        Self {
+            scheme_binding: None,
+            prefixes: HashMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Hash, PartialEq, Eq)]
@@ -179,8 +218,8 @@ struct ScopedPrefix {
     path: Path,
 }
 
-impl SchemeStores {
-    fn resolve(&self, url: &Url) -> Option<(&str, &Store)> {
+impl<T> SchemeBindings<T> {
+    fn resolve(&self, url: &Url) -> Option<(&str, &T)> {
         let path = binding_path(url)?;
         self.prefixes
             .iter()
@@ -189,7 +228,7 @@ impl SchemeStores {
             })
             .max_by_key(|(prefix, _)| prefix.path.as_ref().len())
             .map(|(prefix, store)| (prefix.path.as_ref(), store))
-            .or_else(|| self.scheme_store.as_ref().map(|store| ("", store)))
+            .or_else(|| self.scheme_binding.as_ref().map(|store| ("", store)))
     }
 }
 
@@ -206,7 +245,7 @@ fn binding_path(url: &Url) -> Option<Path> {
 }
 
 struct LanceStoreProvider {
-    stores: Arc<SchemeStores>,
+    stores: Arc<SchemeBindings<Store>>,
     fallback: Option<Arc<dyn ObjectStoreProvider>>,
 }
 
