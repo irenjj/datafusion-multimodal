@@ -258,7 +258,11 @@ class ActorPoolEndToEndTests(unittest.TestCase):
     def test_ray_pool_finalizes_and_reads_four_parquet_splits(self):
         binary = Path(os.environ["DIST_WORKER_E2E"]).resolve()
         python_dir = Path(__file__).resolve().parent
-        fixture = python_dir.parents[2] / "parquet-testing/data/alltypes_plain.parquet"
+        try:
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+        except ImportError:
+            self.skipTest("requires PyArrow")
         env = {
             key: value for key, value in os.environ.items()
             if not key.startswith(("AWS_", "MINIO_", "OPENAI_", "DF_DIST_LLM_"))
@@ -278,8 +282,9 @@ finally:
             root = Path(directory)
             source, output, job = root / "source", root / "out", root / "job.json"
             source.mkdir()
+            rows = pa.table({"id": pa.array(range(8), type=pa.int32())})
             for index in range(4):
-                shutil.copyfile(fixture, source / f"{index}.parquet")
+                pq.write_table(rows, source / f"{index}.parquet")
             secret = "fixture-only-secret"
             completed = subprocess.run(
                 [sys.executable, "-B", "-c", launcher, "--worker", str(binary),

@@ -4,35 +4,34 @@ SPDX-FileCopyrightText: See the NOTICE file distributed with this work for addit
 SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 -->
 
-# AI engine verification
+# Verification
 
-Select every surface touched by the change and use [the test index](TEST_INDEX.md) to identify the tests and fixtures. Run `cargo fmt --all -- --check` for every PR in this workflow. The table uses these shell functions for the crate checks.
+Select every surface touched by the change and use [the test index](TEST_INDEX.md) to identify the tests and fixtures. Run `cargo fmt --all -- --check` and `taplo fmt --check` for every change. The table uses these shell functions for the crate checks.
 
 ```bash
 lint() { cargo clippy --locked -p "$@" --all-targets -- -D warnings; }
 tests() { cargo nextest run --locked --cargo-profile ci -p "$@"; }
 ```
 
-| Change surface  | PR gate after fmt                                                                                                                                                                                                                                          | Nightly or targeted replay                                                                                                                                                                      |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| ai-contract     | `lint datafusion-ai --no-default-features` and `tests datafusion-ai --no-default-features` (includes `--test contract`)                                                                                                                                    | `PROPTEST_CASES=4096 PROPTEST_RNG_SEED=2026 cargo test --locked -p datafusion-ai --no-default-features --test contract`. Mutate envelope or schema validation when it changes.                  |
-| ai-runtime      | `lint datafusion-ai` and `tests datafusion-ai` with default `runtime`. Nextest runs the LLM unit tests and the `contract` and `runtime` targets.                                                                                                           | `cargo test --locked --profile ci -p datafusion-ai --test runtime` replays worker decode, checkpoint, concurrency, retry and cancellation cases.                                                |
-| ai-http         | `lint datafusion-ai --features http` and `tests datafusion-ai --features http`. Loopback tests cover chat, text and image embeddings, vision, and reranking.                                                                                               | `cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features http --test http`. Check core wiring with `lint datafusion --features ai-http`.                                      |
-| core-ai-http    | `cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm` covers embedding, vision, and reranking through SQL and generated Parquet.                                                                                     | [Replay loopback TLS with a custom CA](#ai-custom-ca-loopback).                                                                                                                                 |
-| lake-storage    | `lint datafusion-lake` and `tests datafusion-lake`. Covers pinned Lance and Paimon scans, split replay, scalar pushdown, descriptor-only media projection and bounded resolution.                                                                          | Replay `cargo nextest run --locked --cargo-profile ci -p datafusion-lake --test readonly_scan --test split_contract` using generated local fixtures.                                            |
-| dist-checkpoint | `lint datafusion-dist --features ai` and `tests datafusion-dist --features ai`. The first durable writer wins. Covers immutable artifacts, `df.ai_error` routing and restart from partial checkpoints.                                                     | Run `tests datafusion-dist --all-features` for the combined feature build.                                                                                                                      |
-| dist-worker     | `lint datafusion-dist`, `tests datafusion-dist` and `python3 -m unittest discover -s datafusion/dist/python -v`. Covers stateless and persistent workers, Ray lease recovery, job-wide limits, manifest reads, stage chaining and the offline SDK.         | [Run the Parquet worker protocol](#distributed-parquet-worker).                                                                                                                                 |
-| lake-retrieval  | `lint datafusion-lake`, `tests datafusion-lake` and `bash datafusion/lake/tests/check-dependencies.sh`. Covers indexed retrieval, weighted fusion, late reads and dependency isolation.                                                                    | `cargo nextest run --locked --cargo-profile ci -p datafusion-lake -E 'test(search::)'` replays the retrieval contract with local fixtures.                                                      |
-| dist-plan       | `lint datafusion-dist` and `tests datafusion-dist` (target `dist`). Covers map-only admission, zero-input file scan extensions, versioned operator and file codecs, split fingerprints and metric isolation.                                               | `DIST_FUZZ_CASES=36 DIST_FUZZ_SEED=2026 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --test dist fuzz`. Use `DIST_FUZZ_REPLAY=dataset_seed,case_seed` for one failing case. |
-| dist-ai         | `lint datafusion-dist --features ai` and `tests datafusion-dist --features ai`. Covers `LlmExec` transport, worker provider registration, speculation policy and metrics across attempts.                                                                  | `cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai --test dist ai_codec`.                                                                                          |
-| dist-ai-http    | `lint datafusion-dist --features ai-http` and `tests datafusion-dist --features ai-http`. Covers worker HTTP backend selection and keeps reqwest out of the `ai` dependency graph.                                                                         | [Compare feature dependencies](#distributed-parquet-worker).                                                                                                                                    |
-| dist-runtime    | `lint datafusion-dist` and `tests datafusion-dist`. Covers deterministic worker recovery, attempt fencing and 256 seeded lease sequences.                                                                                                                  | [Replay high-sample proptest and both TLC configurations](#distributed-scheduler-replay).                                                                                                       |
-| assembly        | `lint datafusion --features ai` and `tests datafusion --features ai --lib --test core_integration`. The manual LLM workflow will run `--test llm` with default features plus `llm` and with `--no-default-features --features sql,string_expressions,llm`. | `LLM_FUZZ_CASES=1000 LLM_FUZZ_SEED=2026 cargo test --locked -p datafusion --features llm --test llm differential_fuzz` replays SQL planning and execution against the row oracle.               |
-| repo-infra      | `scripts/test-evidence.sh` and the workflow fmt gate. Run `./ci/scripts/doc_prettier_check.sh` for Markdown changes.                                                                                                                                       | Replay the three PR jobs with the toolchain or runner image being updated.                                                                                                                      |
+| Change surface  | PR gate after fmt                                                                                                                                                                                                                              | Nightly or targeted replay                                                                                                                                                                      |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ai-contract     | `lint datafusion-ai --no-default-features` and `tests datafusion-ai --no-default-features` (includes `--test contract`)                                                                                                                        | `PROPTEST_CASES=4096 PROPTEST_RNG_SEED=2026 cargo test --locked -p datafusion-ai --no-default-features --test contract`. Mutate envelope or schema validation when it changes.                  |
+| ai-runtime      | `lint datafusion-ai --no-default-features --features runtime` and `tests datafusion-ai --no-default-features --features runtime`. Covers contract and runtime targets plus LLM unit tests.                                                     | `cargo test --locked --profile ci -p datafusion-ai --no-default-features --features runtime --test runtime` replays worker decode, checkpoint, concurrency, retry and cancellation cases.       |
+| ai-http         | `lint datafusion-ai --no-default-features --features runtime,http` and `tests datafusion-ai --no-default-features --features runtime,http`. Loopback tests cover chat, embeddings, vision, and reranking.                                      | [Replay loopback TLS with a custom CA](#ai-custom-ca-loopback).                                                                                                                                 |
+| ai-session-http | `cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm` covers embedding, vision, and reranking through SQL and generated Parquet.                                                                 | [Replay SQL session tests](#ai-session-registration).                                                                                                                                           |
+| lake-storage    | `lint datafusion-lake` and `tests datafusion-lake`. Covers pinned Lance and Paimon scans, split replay, scalar pushdown, descriptor-only media projection and bounded resolution.                                                              | Replay `cargo nextest run --locked --cargo-profile ci -p datafusion-lake --test readonly_scan --test split_contract` using generated local fixtures.                                            |
+| dist-checkpoint | `lint datafusion-dist --features ai` and `tests datafusion-dist --features ai`. The first durable writer wins. Covers immutable artifacts, `df.ai_error` routing and restart from partial checkpoints.                                         | Run `tests datafusion-dist --all-features` for the combined feature build.                                                                                                                      |
+| dist-worker     | `lint datafusion-dist`, `tests datafusion-dist` and `python3 -m unittest discover -s crates/dist/python -v`. Covers stateless and persistent workers, Ray lease recovery, job-wide limits, manifest reads, stage chaining and the offline SDK. | [Run the Parquet worker protocol](#distributed-parquet-worker).                                                                                                                                 |
+| lake-retrieval  | `lint datafusion-lake`, `tests datafusion-lake` and `bash crates/lake/tests/check-dependencies.sh`. Covers indexed retrieval, weighted fusion, late reads and dependency isolation.                                                            | `cargo nextest run --locked --cargo-profile ci -p datafusion-lake -E 'test(search::)'` replays the retrieval contract with local fixtures.                                                      |
+| dist-plan       | `lint datafusion-dist` and `tests datafusion-dist` (target `dist`). Covers map-only admission, zero-input file scan extensions, versioned operator and file codecs, split fingerprints and metric isolation.                                   | `DIST_FUZZ_CASES=36 DIST_FUZZ_SEED=2026 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --test dist fuzz`. Use `DIST_FUZZ_REPLAY=dataset_seed,case_seed` for one failing case. |
+| dist-ai         | `lint datafusion-dist --features ai` and `tests datafusion-dist --features ai`. Covers `LlmExec` transport, worker provider registration, speculation policy and metrics across attempts.                                                      | `cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai --test dist ai_codec`.                                                                                          |
+| dist-ai-http    | `lint datafusion-dist --features ai-http` and `tests datafusion-dist --features ai-http`. Covers worker HTTP backend selection and keeps reqwest out of the `ai` dependency graph.                                                             | [Compare feature dependencies](#distributed-parquet-worker).                                                                                                                                    |
+| dist-runtime    | `lint datafusion-dist` and `tests datafusion-dist`. Covers deterministic worker recovery, attempt fencing and 256 seeded lease sequences.                                                                                                      | [Replay high-sample proptest and both TLC configurations](#distributed-scheduler-replay).                                                                                                       |
+| assembly        | `lint datafusion-ai --features session` and `tests datafusion-ai --features session`. Covers fresh and rebuilt sessions. Run `llm` and `ai_assembly` with `session` and again with `session,http` to cover the local HTTP providers.           | `LLM_FUZZ_CASES=1000 LLM_FUZZ_SEED=2026 cargo test --locked -p datafusion-ai --features session --test llm differential_fuzz` replays SQL planning and execution against the row oracle.        |
 
-The crate verifier selects gates for directories changed from the supplied base. AI changes run the contract, runtime and opt-in HTTP gates. Lake and dist changes run their crate gates. Core changes run the assembly lane with `ai`. Existing DataFusion workflows provide the SQL, extended and LLM suites. Schedule the larger fuzz and fault-injection suites in the nightly lane. Run focused mutations manually when a listed decision changes.
+The crate verifier selects gates for directories changed from the supplied base. AI changes run the contract, runtime with HTTP, and session builds. Lake and dist changes run the all-features crate gates. Run the larger fuzz and fault-injection suites separately. Run focused mutations when a listed decision changes.
 
-For focused mutation testing, run `cargo mutants -p datafusion-ai --no-default-features --file 'datafusion/ai/src/**/*.rs'` from the root. Substitute the affected package, feature flags and changed source paths for another surface. Retain the mutation outcomes and record the replay command and fixture seed.
+For focused mutation testing, run `cargo mutants -p datafusion-ai --no-default-features --file 'crates/ai/src/**/*.rs'` from the root. Substitute the affected package, feature flags and changed source paths for another surface. Retain the mutation outcomes and record the replay command and fixture seed.
 
 ## Lake scan contract
 
@@ -116,21 +115,12 @@ dist-worker commit-split --job stage-job.json --artifact attempt.json
 # Run and commit each remaining pending split before finalizing.
 dist-worker finalize-stage --job stage-job.json
 
-python3 datafusion/dist/python/ray_driver.py --worker dist-worker --ray-address auto \
+python3 crates/dist/python/ray_driver.py --worker dist-worker --ray-address auto \
   --pool-size 4 --max-global-inflight 2 --max-splits-per-minute 120 \
   --sql 'SELECT id FROM input' --table input=/shared/input --job stage-job.json --output-root /shared/out
 ```
 
-Run the driver on the Ray head to use the cluster's Python and Ray versions. On the `ray-vlm` head the driver runs with Python 3.10.18 and Ray 2.47.1. Copy the Python directory to the head and stream the worker environment from the caller's stdin.
-
-```bash
-kubectl -n ray-vlm cp datafusion/dist/python vlm-head-tfczb:/tmp/dist-python -c ray-head
-kubectl -n ray-vlm exec -i vlm-head-tfczb -c ray-head -- \
-  python3 -B /tmp/dist-python/ray_driver.py --ray-address auto --secrets-stdin \
-  --worker s3://artifacts/dist-worker --sql 'SELECT id FROM input' \
-  --table input=s3://datasets/input/ --job /tmp/stage-job.json \
-  --output-root s3://results/df-dist-run < /tmp/secrets.json
-```
+On a Ray cluster, run the driver on the head with the cluster’s Python and Ray versions. Use `--secrets-stdin` when supplying worker credentials from the caller.
 
 With `--ray-address auto` or no address, the driver calls `ray.init()`. Ray Client addresses such as `ray://head:10001` require matching Ray versions and matching Python major and minor versions. For example, Python 3.12 cannot connect as a Ray Client to Python 3.10. HTTP dashboard addresses belong to `ray job submit --address http://head:8265`, whose entrypoint can run the driver with `--ray-address auto`.
 
@@ -176,7 +166,7 @@ GC verifies the manifest totals and fingerprints, matches every winner to its `C
 
 GC rejects local symlink escapes for winner and candidate paths. Keep the filesystem directory layout stable during collection. Published winner paths stay immutable, so late writes can only add orphan candidates and can never put a winner in the deletion set. Run GC again to collect orphans written after listing. After deletion the worker reopens the stage and decodes both tables to check row counts against the manifest. An interrupted or partially failed delete can be retried. Repeating a successful collection without new writes deletes zero objects.
 
-Add `datafusion/dist/python` to `PYTHONPATH` to use the SDK. `run_stage()` launches the Ray driver with the current Python interpreter and worker environment. It returns the metrics and winner paths from finalization. `StageResult.load()` accepts the same root as `query-stage`, and `StageResult.from_manifest()` accepts a specific manifest file or S3 object. Install `boto3` to load an S3 manifest. The result exposes only the selected paths, with absolute local paths or S3 URIs in split ID order. Storage engines open those paths directly.
+Add `crates/dist/python` to `PYTHONPATH` to use the SDK. `run_stage()` launches the Ray driver with the current Python interpreter and worker environment. It returns the metrics and winner paths from finalization. `StageResult.load()` accepts the same root as `query-stage`, and `StageResult.from_manifest()` accepts a specific manifest file or S3 object. Install `boto3` to load an S3 manifest. The result exposes only the selected paths, with absolute local paths or S3 URIs in split ID order. Storage engines open those paths directly.
 
 ```python
 from stage_sdk import StageResult, run_stage
@@ -250,10 +240,10 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features lake
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features lake,s3 --bin dist-worker job::s3_tests
 cargo tree --locked -p datafusion-dist --features ai
 cargo tree --locked -p datafusion-dist --features ai-http
-python3 -m unittest discover -s datafusion/dist/python -v
+python3 -m unittest discover -s crates/dist/python -v
 ```
 
-With Ray installed locally and the pinned `parquet-testing` fixtures available, set `DIST_WORKER_E2E` to the built `dist-worker` executable and rerun the Python suite to exercise the actor pool and read back its committed Parquet output. Set `DIST_WORKER_REPLAY_E2E` to a worker built with `ai` and install PyArrow to exercise both Ray replay modes with the mock inference backend. Set `DIST_WORKER_429_E2E` to a worker built with `ai-http` to exercise adaptive concurrency after a raised HTTP 429 in both Ray modes.
+With Ray and PyArrow installed locally, set `DIST_WORKER_E2E` to the built `dist-worker` executable and rerun the Python suite to exercise the actor pool and read back its committed Parquet output from four generated files. Set `DIST_WORKER_REPLAY_E2E` to a worker built with `ai` and install PyArrow to exercise both Ray replay modes with the mock inference backend. Set `DIST_WORKER_429_E2E` to a worker built with `ai-http` to exercise adaptive concurrency after a raised HTTP 429 in both Ray modes.
 
 ## Distributed scheduler replay
 
@@ -267,15 +257,24 @@ PROPTEST_CASES=4096 DIST_LEASE_PROPTEST_SEED=3099 \
 The default seed is `0xc1b` (3099). If both seed variables are set, proptest's
 `PROPTEST_RNG_SEED` overrides `DIST_LEASE_PROPTEST_SEED`.
 
-With the [official TLC JAR in `/home/renjj/df-ci-data/tools`](../datafusion/dist/specs/README.md#replay-with-tlc),
+With the [official TLC JAR](../crates/dist/specs/README.md#replay-with-tlc),
 run both exhaustive model configurations with deadlock checking enabled.
 
 ```bash
 for config in LeasedSplitQueue LeasedSplitQueueHardCap; do
-  java -XX:+UseParallelGC -cp /home/renjj/df-ci-data/tools/tla2tools.jar tlc2.TLC \
+  java -XX:+UseParallelGC -cp "${TLC_JAR:-${XDG_CACHE_HOME:-$HOME/.cache}/tla-plus/tla2tools.jar}" tlc2.TLC \
     -workers auto -noGenerateSpecTE -metadir "/tmp/tlc-states-$config" \
-    -config "datafusion/dist/specs/$config.cfg" datafusion/dist/specs/LeasedSplitQueue.tla
+    -config "crates/dist/specs/$config.cfg" crates/dist/specs/LeasedSplitQueue.tla
 done
+```
+
+## AI session registration
+
+The default AI features include `session`. Use `SessionStateBuilderAiExt::with_ai()` after setting the session config and installing any standard DataFusion features. Use `session_context_with_ai()` for a session with default DataFusion features. The `runtime` and `http` features can be used with defaults disabled for consumers that only need inference and execution.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session --test llm --test ai_assembly
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm
 ```
 
 ## AI custom CA loopback
@@ -310,8 +309,8 @@ Set `schema_retries` to an integer from 0 to 3 to resend a row whose completion 
 cargo test --locked --profile ci -p datafusion-ai --lib schema
 cargo nextest run --locked --cargo-profile ci -p datafusion-ai --test runtime -E 'test(structured_) | test(schema_retr) | test(worker_decode_preserves_schema_order)'
 cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features http --test http
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm structured_chat_sql
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai --test core_integration ai_assembly
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm structured_chat_sql
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session --test ai_assembly
 ```
 
 ## AI embedding dimensions
@@ -320,7 +319,7 @@ For embedding providers that support a configurable output size, set `send_dimen
 
 ```bash
 cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features http --test http embeddings_send_dimensions
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm parquet_sql_embeds_text
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm parquet_sql_embeds_text
 ```
 
 ## AI multimodal embedding and reranking
@@ -335,7 +334,7 @@ The HTTP backend restores document order from response indices. It sends at most
 
 ```bash
 cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features http -E 'test(multimodal) + test(rerank) + test(embeddings_send_dimensions)'
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm multimodal
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm multimodal
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai --lib ai::tests
 ```
 
@@ -351,8 +350,8 @@ Custom `LlmBackend` implementations receive one `LlmRequest::media` slot per pro
 
 ```bash
 cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features http vision
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm vision
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm parquet_sql_isolates_multi_image_and_schema_errors
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm vision
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm parquet_sql_isolates_multi_image_and_schema_errors
 ```
 
 ## AI vision image downsampling
@@ -378,10 +377,10 @@ Interlaced 8-bit PNG, WebP, GIF, and unsupported JPEG modes such as CMYK/YCCK, 1
 ```bash
 cargo test --locked --profile ci -p datafusion-ai --lib llm::image::tests
 cargo nextest run --locked --cargo-profile ci -p datafusion-ai --test runtime vision_resize_isolates_mixed_formats_and_honors_fallback
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm vision_validates_image_resize_options_at_planning
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm parquet_sql_vision_downsamples_images_and_retries_schema_rows
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm sql_vision_transcodes_png_to_jpeg_over_http
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm parquet_sql_transcodes_images_for_embed_rerank_and_vlm
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm vision_validates_image_resize_options_at_planning
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm parquet_sql_vision_downsamples_images_and_retries_schema_rows
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm sql_vision_transcodes_png_to_jpeg_over_http
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm parquet_sql_transcodes_images_for_embed_rerank_and_vlm
 ```
 
 ## AI media references from MP4
@@ -394,30 +393,24 @@ MIME comes from the first sample description. `mjpg`, `jpeg`, and `MJPG` map to 
 
 ```bash
 cargo nextest run --locked --cargo-profile ci -p datafusion-ai -E 'test(mp4::tests)'
-cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm mp4_keyframe_refs_returns_media_ranges_and_plans_as_vision_input
-cargo nextest run --locked --cargo-profile ci -p datafusion --no-default-features --features ai-http --test llm rerank_rejects_h264_media_before_resolving
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test llm mp4_keyframe_refs_returns_media_ranges_and_plans_as_vision_input
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session --test llm rerank_rejects_h264_media_before_resolving
 ```
 
 ## Evidence
 
-Start from a clean checkout with Bash 5, Git, GNU coreutils and `jq` on PATH. Use the local two-node `df-ci` pool for routine verification and store evidence outside the checkout. Use a separate lane name per command and a fresh output directory for a rerun.
+Start from a clean checkout with Bash, Git, GNU coreutils and `jq` on PATH. Store evidence outside the checkout. Use a separate lane name per command and a fresh output directory for a rerun.
 
 ```bash
-DF_CI=1 scripts/verify-changed-crates.sh "$(git merge-base origin/main HEAD)" ~/df-ci-data/evidence/my-task/
+evidence_dir="${XDG_STATE_HOME:-$HOME/.local/state}/datafusion-multimodal/evidence/my-task"
+scripts/verify-changed-crates.sh HEAD~1 "$evidence_dir"
 ```
 
-This command checks for oversized Git blobs before selecting crate gates. `DF_CI_BIN` overrides the default `/home/renjj/repo/datafusion-ci/bin/df-ci` path. To capture a single pool job, use its full log as the evidence output.
+`df-ci` is an optional internal build runner. Set `DF_CI=1` to use it when it is installed and set `DF_CI_BIN` to its executable if it is outside PATH. To capture a single local check, pass the command to the evidence script.
 
 ```bash
-scripts/evidence.sh --name ai-contract --output-dir ~/df-ci-data/evidence/my-task/ -- \
-  df-ci run --repo "$PWD" --ensure-submodules --cat-logs --command \
-  'cargo nextest run --locked --cargo-profile ci -p datafusion-ai --no-default-features --test contract'
-```
-
-GitHub Actions verification runs on demand via `workflow_dispatch`. The `base_ref` input accepts a branch or commit and defaults to `main`.
-
-```bash
-gh workflow run ci.yml -R irenjj/datafusion --ref my-branch
+scripts/evidence.sh --name ai-contract --output-dir "$evidence_dir" -- \
+  cargo nextest run --locked --cargo-profile ci -p datafusion-ai --no-default-features --test contract
 ```
 
 In the PR, record each command, exit code and evidence manifest or artifact path. Record the reason for every applicable check that did not run, including TODO targets, unavailable fixtures and nightly scope. For randomized runs, include the seed, case count and replay command.
@@ -428,7 +421,7 @@ Check the log against its SHA-256 from the manifest directory.
 
 ```bash
 revision=$(git rev-parse HEAD)
-cd ~/df-ci-data/evidence/my-task/
+cd "$evidence_dir"
 jq -r '.artifacts[] | "\(.sha256)  \(.path)"' "ai-contract-$revision.json" | sha256sum --check
 ```
 

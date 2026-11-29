@@ -20,11 +20,11 @@ use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 #[cfg(feature = "ai")]
-use datafusion_ai::ObjectStoreMediaResolver;
-#[cfg(feature = "ai")]
 use datafusion_ai::llm::{LlmBackend, LlmProviderRegistry, MockLlmBackend};
 #[cfg(feature = "ai-http")]
 use datafusion_ai::llm::{OpenAiHttpBackend, OpenAiHttpConfig};
+#[cfg(feature = "ai")]
+use datafusion_ai::{ObjectStoreMediaResolver, SessionStateBuilderAiExt};
 use datafusion_dist::{
     DistCodecs, LocalWorker, ParquetSplitSink, SinkOptions, Split, StageOutputReader,
     StagePlan, split_plan_for_distribution_with_codecs,
@@ -305,6 +305,9 @@ pub(super) async fn query_stage(
     root: &str,
     sql: &str,
 ) -> Result<datafusion::dataframe::DataFrame> {
+    #[cfg(feature = "ai")]
+    let ctx = datafusion_ai::session_context_with_ai();
+    #[cfg(not(feature = "ai"))]
     let ctx = SessionContext::new();
     let location = Location::parse(root)?;
     location.register_input(&ctx, &mut BTreeSet::new())?;
@@ -583,7 +586,7 @@ fn session(lake: bool) -> Result<SessionContext> {
         let builder = SessionStateBuilder::new_with_default_features()
             .with_config(config)
             .with_runtime_env(runtime)
-            .with_llm_provider_registry(llm_registry()?);
+            .with_ai_registry(llm_registry()?);
         Ok(SessionContext::new_with_state(builder.build()))
     }
     #[cfg(not(feature = "ai"))]

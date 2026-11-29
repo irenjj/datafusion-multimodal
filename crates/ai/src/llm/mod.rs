@@ -12,6 +12,8 @@ mod logical;
 mod options;
 mod physical;
 mod schema;
+#[cfg(feature = "session")]
+mod session;
 mod stream;
 
 pub use backend::{
@@ -26,13 +28,19 @@ pub use options::{
     ImageOutputFormat, ImageResizeFallback, LlmOptions, OnError, SchemaMode,
 };
 pub use physical::{LlmExec, MediaPlan, plan_llm};
+#[cfg(feature = "session")]
+pub use session::{
+    LlmExtensionPlanner, SessionStateBuilderAiExt, llm_provider_registry,
+    session_context_with_ai, session_context_with_ai_config,
+    session_context_with_ai_registry,
+};
 
 use std::sync::Arc;
 
 use datafusion_expr::ScalarUDF;
 use datafusion_expr::planner::ExprPlanner;
 use datafusion_optimizer::simplify_expressions::SimplifyExpressions;
-use datafusion_optimizer::{Analyzer, Optimizer, OptimizerRule};
+use datafusion_optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerRule};
 
 /// The inference task performed by an [`LlmExec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -102,12 +110,23 @@ pub fn marker_expr_planner() -> Arc<dyn ExprPlanner> {
 #[doc(hidden)]
 pub fn analyzer() -> Analyzer {
     let mut analyzer = Analyzer::new();
-    analyzer.rules.push(Arc::new(logical::ValidateLlm));
+    install_analyzer_rule(&mut analyzer);
     analyzer
 }
 
-/// Creates the default LLM-aware optimizer or rebinds the LLM rule in the
-/// supplied optimizer to the session's [`LlmProviderRegistry`].
+fn install_analyzer_rule(analyzer: &mut Analyzer) {
+    let rule = logical::ValidateLlm;
+    if !analyzer
+        .rules
+        .iter()
+        .any(|existing| existing.name() == rule.name())
+    {
+        analyzer.rules.push(Arc::new(rule));
+    }
+}
+
+/// Installs the LLM rule in the supplied or default optimizer, bound to
+/// the session's [`LlmProviderRegistry`].
 ///
 /// # Public Only for Internal Use:
 ///
@@ -118,22 +137,19 @@ pub fn optimizer(
     optimizer: Option<Optimizer>,
     registry: &LlmProviderRegistry,
 ) -> Optimizer {
+    let mut optimizer = optimizer.unwrap_or_default();
     let rule = Arc::new(logical::LlmProjectRule::new(registry.clone()));
-    if let Some(mut optimizer) = optimizer {
+    if let Some(previous) = optimizer.rules.iter_mut().find(|r| r.name() == rule.name()) {
         // A builder derived from another session may replace the registry.
-        if let Some(previous) =
-            optimizer.rules.iter_mut().find(|r| r.name() == rule.name())
-        {
-            *previous = rule;
-        }
-        return optimizer;
+        *previous = rule;
+    } else {
+        let simplify = SimplifyExpressions::new();
+        let insert_at = optimizer
+            .rules
+            .iter()
+            .position(|rule| rule.name() == simplify.name())
+            .map_or(0, |index| index + 1);
+        optimizer.rules.insert(insert_at, rule);
     }
-    let mut optimizer = Optimizer::new();
-    let simplify = optimizer
-        .rules
-        .iter()
-        .position(|rule| rule.name() == SimplifyExpressions::new().name())
-        .expect("Default optimizer includes SimplifyExpressions");
-    optimizer.rules.insert(simplify + 1, rule);
     optimizer
 }

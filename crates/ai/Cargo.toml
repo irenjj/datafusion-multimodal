@@ -16,7 +16,7 @@ repository = { workspace = true }
 workspace = true
 
 [features]
-default = ["runtime"]
+default = ["runtime", "session"]
 runtime = [
     "datafusion-common/object_store",
     "dep:datafusion-common-runtime",
@@ -38,12 +38,19 @@ runtime = [
     "dep:url",
 ]
 http = ["runtime", "dep:reqwest", "dep:httpdate"]
+session = ["runtime", "dep:datafusion"]
 
 [dependencies]
 arrow = { workspace = true }
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
+datafusion = { workspace = true, optional = true, features = [
+    "encoding_expressions",
+    "parquet",
+    "sql",
+    "string_expressions",
+] }
 datafusion-common = { workspace = true }
 datafusion-common-runtime = { workspace = true, optional = true }
 datafusion-execution = { workspace = true, optional = true }
@@ -68,13 +75,27 @@ tokio-util = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
+parquet = { workspace = true }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
+rand = { workspace = true }
+tempfile = { workspace = true }
+test-utils = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "net", "io-util", "rt-multi-thread"] }
+
+[[test]]
+name = "ai_assembly"
+path = "tests/ai_assembly/mod.rs"
+required-features = ["session"]
 
 [[test]]
 name = "http"
 path = "tests/http.rs"
 required-features = ["http"]
+
+[[test]]
+name = "llm"
+path = "tests/llm.rs"
+required-features = ["session"]
 
 [[test]]
 name = "runtime"

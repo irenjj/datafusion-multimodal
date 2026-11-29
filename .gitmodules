@@ -1,0 +1,4 @@
+[submodule "submodules/datafusion"]
+	path = submodules/datafusion
+	url = https://github.com/irenjj/datafusion.git
+	branch = df57-multimodal-base

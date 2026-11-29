@@ -20,7 +20,7 @@ use datafusion::parquet::arrow::ArrowWriter;
 use datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
 use datafusion_ai::llm::{LlmProviderRegistry, MockLlmBackend};
-use datafusion_ai::{MediaRefType, ObjectStoreMediaResolver};
+use datafusion_ai::{MediaRefType, ObjectStoreMediaResolver, SessionStateBuilderAiExt};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use url::Url;
@@ -125,7 +125,7 @@ async fn single_node(input: &Path) -> Result<RecordBatch> {
     let ctx = SessionContext::new_with_state(
         SessionStateBuilder::new_with_default_features()
             .with_config(config)
-            .with_llm_provider_registry(registry)
+            .with_ai_registry(registry)
             .with_runtime_env(runtime)
             .build(),
     );
