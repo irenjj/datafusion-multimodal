@@ -29,6 +29,7 @@ use url::Url;
 
 use self::filter::ScanFilter;
 use crate::lance_table::{LanceScan, LanceScanSpec};
+use crate::paimon_storage::PaimonStorageConfigs;
 use crate::paimon_table::{PaimonScan, PaimonScanSpec, default_paimon_file_io};
 use crate::scan::{LakeScan, LakeSource};
 use crate::{
@@ -72,6 +73,7 @@ pub struct LakeRuntimeConfig {
     lance: Option<StorageProvider<DatasetBuilder>>,
     object_stores: LakeObjectStores,
     paimon: Option<StorageProvider<FileIO>>,
+    paimon_storage: PaimonStorageConfigs,
 }
 
 impl LakeRuntimeConfig {
@@ -120,6 +122,19 @@ impl LakeRuntimeConfig {
         self
     }
 
+    /// Supply worker-local Paimon storage settings. A matching table URL takes
+    /// precedence over the provider supplied by [`Self::with_paimon_file_io`].
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_paimon_storage(mut self, storage: PaimonStorageConfigs) -> Self {
+        self.paimon_storage = storage;
+        self
+    }
+
     /// Register the providers as opaque session state.
     ///
     /// # Public Only for Internal Use:
@@ -152,6 +167,9 @@ impl LakeRuntimeConfig {
     }
 
     pub(crate) fn paimon_file_io(&self, uri: &str) -> Result<FileIO> {
+        if let Some(io) = self.paimon_storage.file_io(uri)? {
+            return Ok(io);
+        }
         if let Some(provider) = &self.paimon {
             return provider(uri);
         }

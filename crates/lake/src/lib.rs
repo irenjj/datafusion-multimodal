@@ -13,6 +13,7 @@ mod filter;
 pub mod index_build;
 mod lance_table;
 mod media;
+pub mod paimon_storage;
 mod paimon_table;
 mod scan;
 #[doc(hidden)]
@@ -20,6 +21,7 @@ pub mod search;
 mod split;
 mod stores;
 mod validation;
+pub mod write;
 
 pub use lance_table::LanceReadOnlyTable;
 pub use media::LakeMediaResolver;
