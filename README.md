@@ -44,6 +44,8 @@ assert!(llm_provider_registry(&state).is_some());
 
 Pass the state to `SessionContext::new_with_state`. Use `.with_ai_registry(registry)` to supply a registry with your inference providers.
 
+On Unix, register an `ArrowIpcBackend` to send inference batches to a local sidecar over a Unix domain socket. See the [Arrow IPC setup guide](crates/ai/python/README.md).
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE.txt). See [NOTICE.txt](NOTICE.txt) for attribution. This project is based on Apache DataFusion. It is neither affiliated with nor endorsed by the Apache Software Foundation.

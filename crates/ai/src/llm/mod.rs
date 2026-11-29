@@ -9,6 +9,8 @@ mod backend;
 mod http;
 mod image;
 mod image_ops;
+#[cfg(unix)]
+mod ipc;
 mod logical;
 mod options;
 mod physical;
@@ -25,6 +27,8 @@ pub use backend::{
 };
 #[cfg(feature = "http")]
 pub use http::{OpenAiHttpBackend, OpenAiHttpConfig};
+#[cfg(unix)]
+pub use ipc::{ArrowIpcBackend, ArrowIpcConfig, ArrowIpcConnectionReuse};
 pub use logical::LlmNode;
 pub use options::{
     ImageOutputFormat, ImageResizeFallback, LlmOptions, OnError, SchemaMode,

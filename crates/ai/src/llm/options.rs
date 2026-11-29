@@ -23,6 +23,8 @@ const DEFAULT_MEDIA_ITEMS: u32 = 16;
 const MAX_MEDIA_ITEMS: u32 = 64;
 const DEFAULT_ROW_MEDIA_BYTES: u64 = 32 << 20;
 const MAX_ROW_MEDIA_BYTES: u64 = 128 << 20;
+const DEFAULT_BATCH_BYTES: u64 = 16 << 20;
+const MAX_BATCH_BYTES: u64 = 256 << 20;
 
 /// Determines how inference handles terminal request and row errors.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
@@ -90,6 +92,9 @@ pub struct LlmOptions {
     pub provider: Option<String>,
     /// Number of non-NULL prompts per request. Defaults to the backend's preference.
     pub batch_size: Option<usize>,
+    /// Total UTF-8 input text and processed media bytes per multimodal or rerank request.
+    /// Defaults to 16 MiB and caps at 256 MiB. A rerank query is counted once.
+    pub max_batch_bytes: Option<u64>,
     /// Maximum concurrent requests per operator across partitions. Defaults to 64.
     pub inflight_limit: Option<usize>,
     /// Timeout per attempt in milliseconds. Defaults to 30,000.
@@ -231,6 +236,15 @@ impl LlmOptions {
         if options.batch_size == Some(0) {
             return invalid_value("batch_size", "at least 1");
         }
+        if options
+            .max_batch_bytes
+            .is_some_and(|limit| !(1..=MAX_BATCH_BYTES).contains(&limit))
+        {
+            return invalid_value(
+                "max_batch_bytes",
+                &format!("between 1 and {MAX_BATCH_BYTES} bytes"),
+            );
+        }
         if let Some(limit) = options.inflight_limit {
             validate_inflight_limit(limit)?;
         }
@@ -361,6 +375,10 @@ impl LlmOptions {
 
     pub(super) fn row_media_byte_limit(&self) -> u64 {
         self.max_row_media_bytes.unwrap_or(DEFAULT_ROW_MEDIA_BYTES)
+    }
+
+    pub(super) fn batch_byte_limit(&self) -> u64 {
+        self.max_batch_bytes.unwrap_or(DEFAULT_BATCH_BYTES)
     }
 
     pub(super) fn output_field(
