@@ -20,10 +20,14 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::{MANIFEST_NAME, MAX_SINGLE_PUT_BYTES, attempt_path, checksum};
-use crate::sink::{stage_path, write_immutable};
+use super::{
+    MANIFEST_NAME, MAX_SEGMENTS, MAX_SINGLE_PUT_BYTES, attempt_path, checksum,
+    segment_path,
+};
+use crate::sink::{is_sha256, stage_path, write_immutable};
 
-const VERSION: u32 = 1;
+const SINGLE_OBJECT_VERSION: u32 = 1;
+const SEGMENTED_VERSION: u32 = 2;
 
 /// One bucket's byte and row counts and range checksum.
 ///
@@ -34,7 +38,7 @@ const VERSION: u32 = 1;
 #[serde(deny_unknown_fields)]
 #[doc(hidden)]
 pub struct ShufflePartitionRange {
-    /// Byte offset in the consolidated object.
+    /// Byte offset in the logical concatenation of the attempt's objects.
     pub offset: u64,
     /// Byte length. An empty partition occupies zero bytes.
     pub len: u64,
@@ -42,9 +46,50 @@ pub struct ShufflePartitionRange {
     pub rows: u64,
     /// SHA-256 of this range, including IPC framing.
     pub sha256: String,
+    /// Ordered slices of a segmented bucket. Omitted for v1 and empty buckets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slices: Vec<ShufflePartitionSlice>,
 }
 
-/// The immutable consolidated object produced by a map attempt.
+/// A range in one segment of a bucket's IPC stream.
+///
+/// # Public Only for Internal Use:
+///
+/// See the [API policy](https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[doc(hidden)]
+pub struct ShufflePartitionSlice {
+    /// Index in the checkpoint's segment list.
+    pub segment_idx: usize,
+    /// Byte offset within that segment.
+    pub offset: u64,
+    /// Number of bytes in this slice.
+    pub len: u64,
+    /// Bucket row count on the final slice, zero on every earlier slice.
+    pub rows: u64,
+    /// SHA-256 of the bytes in this slice.
+    pub sha256: String,
+}
+
+/// One immutable object of a segmented shuffle attempt.
+///
+/// # Public Only for Internal Use:
+///
+/// See the [API policy](https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+#[doc(hidden)]
+pub struct ShuffleSegment {
+    /// Object path relative to the stage root.
+    pub object_path: String,
+    /// Object size in bytes.
+    pub len: u64,
+    /// SHA-256 of the entire object.
+    pub sha256: String,
+}
+
+/// The immutable objects produced by a map attempt.
 ///
 /// # Public Only for Internal Use:
 ///
@@ -55,35 +100,67 @@ pub struct ShufflePartitionRange {
 pub struct ShuffleSplitCheckpoint {
     /// Map split identifier, scoped to the shuffle stage.
     pub split_id: u64,
-    /// Attempt that produced this object.
+    /// Attempt that produced these objects.
     pub attempt_id: u32,
-    /// Object path relative to the stage root.
+    /// Single-object path relative to the stage root. Empty for a segmented attempt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub object_path: String,
-    /// Byte size of the consolidated object.
+    /// Byte size of the attempt summed across its objects.
     pub total_len: u64,
     /// Contiguous ranges in ascending partition order.
     pub partitions: Vec<ShufflePartitionRange>,
-    /// SHA-256 of the entire consolidated object.
+    /// SHA-256 of the logical concatenation of the objects.
     pub sha256: String,
+    /// Ordered objects of a segmented attempt. Omitted for a single object.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub segments: Vec<ShuffleSegment>,
 }
 
 impl ShuffleSplitCheckpoint {
     fn validate(&self, partitions: usize) -> Result<()> {
         if self.attempt_id > u32::from(u16::MAX)
-            || self.object_path != attempt_path(self.split_id, self.attempt_id)
             || self.partitions.len() != partitions
-            || self.total_len > MAX_SINGLE_PUT_BYTES
-            || !valid_sha256(&self.sha256)
+            || !is_sha256(&self.sha256)
         {
             return exec_err!("Invalid shuffle checkpoint for split {}", self.split_id);
         }
+        let segmented = !self.segments.is_empty();
+        if segmented {
+            if !self.object_path.is_empty()
+                || !(2..=MAX_SEGMENTS).contains(&self.segments.len())
+            {
+                return exec_err!(
+                    "Invalid shuffle segment list for split {}",
+                    self.split_id
+                );
+            }
+            for (index, segment) in self.segments.iter().enumerate() {
+                if segment.object_path
+                    != segment_path(self.split_id, self.attempt_id, index)
+                    || !(1..=MAX_SINGLE_PUT_BYTES).contains(&segment.len)
+                    || !is_sha256(&segment.sha256)
+                {
+                    return exec_err!(
+                        "Invalid shuffle segment {index} for split {}",
+                        self.split_id
+                    );
+                }
+            }
+        } else if self.object_path != attempt_path(self.split_id, self.attempt_id)
+            || self.total_len > MAX_SINGLE_PUT_BYTES
+        {
+            return exec_err!("Invalid shuffle checkpoint for split {}", self.split_id);
+        }
+
         let mut end = 0_u64;
         let empty_sha = checksum(&[]);
+        let (mut segment_idx, mut offset) = (0, 0);
         for (partition, range) in self.partitions.iter().enumerate() {
             if range.offset != end
                 || (range.len == 0) != (range.rows == 0)
                 || (range.len == 0 && range.sha256 != empty_sha)
-                || !valid_sha256(&range.sha256)
+                || !is_sha256(&range.sha256)
+                || (!segmented && !range.slices.is_empty())
             {
                 return exec_err!(
                     "Invalid shuffle range for split {} partition {partition}",
@@ -93,10 +170,110 @@ impl ShuffleSplitCheckpoint {
             end = end
                 .checked_add(range.len)
                 .ok_or_else(|| exec_datafusion_err!("Shuffle range overflow"))?;
+            if segmented {
+                let mut remaining = range.len;
+                for slice in &range.slices {
+                    let segment = self.segments.get(segment_idx).ok_or_else(|| {
+                        exec_datafusion_err!("Unexpected shuffle slice after the last segment for split {} partition {partition}", self.split_id)
+                    })?;
+                    let len = remaining.min(segment.len - offset);
+                    let rows = if len == remaining { range.rows } else { 0 };
+                    if len == 0
+                        || slice.segment_idx != segment_idx
+                        || slice.offset != offset
+                        || slice.len != len
+                        || slice.rows != rows
+                        || !is_sha256(&slice.sha256)
+                    {
+                        return exec_err!(
+                            "Invalid shuffle slice for split {} partition {partition}",
+                            self.split_id
+                        );
+                    }
+                    remaining -= len;
+                    offset += len;
+                    if offset == segment.len {
+                        segment_idx += 1;
+                        offset = 0;
+                    }
+                }
+                if remaining != 0 {
+                    return exec_err!(
+                        "Missing shuffle slices for split {} partition {partition}",
+                        self.split_id
+                    );
+                }
+            }
         }
-        if self.total_len != end || (end == 0 && self.sha256 != empty_sha) {
+        if self.total_len != end
+            || (end == 0 && self.sha256 != empty_sha)
+            || (segmented && segment_idx != self.segments.len())
+        {
             return exec_err!(
                 "Invalid shuffle object length or empty checksum for split {}",
+                self.split_id
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn objects(&self) -> impl Iterator<Item = (&str, u64, &str)> {
+        let single = self.segments.is_empty().then_some((
+            self.object_path.as_str(),
+            self.total_len,
+            self.sha256.as_str(),
+        ));
+        single
+            .into_iter()
+            .chain(self.segments.iter().map(|segment| {
+                (
+                    segment.object_path.as_str(),
+                    segment.len,
+                    segment.sha256.as_str(),
+                )
+            }))
+    }
+
+    pub(crate) async fn verify_objects(
+        &self,
+        store: &dyn ObjectStore,
+        stage_root: &Path,
+    ) -> Result<()> {
+        let mut attempt_hash = Sha256::new();
+        for (relative, len, sha256) in self.objects() {
+            let path = stage_path(stage_root, relative);
+            let object = store.get(&path).await?;
+            if object.meta.size != len || object.meta.location != path {
+                return exec_err!(
+                    "Shuffle object length or metadata does not match checkpoint at {path}"
+                );
+            }
+            let mut bytes = object.into_stream();
+            let mut object_hash = Sha256::new();
+            let mut remaining = len;
+            while let Some(chunk) = bytes.try_next().await? {
+                remaining =
+                    remaining.checked_sub(chunk.len() as u64).ok_or_else(|| {
+                        exec_datafusion_err!(
+                            "Shuffle object length does not match checkpoint at {path}"
+                        )
+                    })?;
+                object_hash.update(&chunk);
+                if !self.segments.is_empty() {
+                    attempt_hash.update(chunk);
+                }
+            }
+            if remaining != 0 || hex::encode(object_hash.finalize()) != sha256 {
+                return exec_err!(
+                    "Shuffle object length or checksum does not match checkpoint at {path}"
+                );
+            }
+        }
+        if !self.segments.is_empty()
+            && hex::encode(attempt_hash.finalize()) != self.sha256
+        {
+            return exec_err!(
+                "Shuffle attempt checksum does not match for split {} at {stage_root}",
                 self.split_id
             );
         }
@@ -160,7 +337,7 @@ impl ShuffleManifestRef {
         let path = Path::parse(&self.path).map_err(object_store::Error::from)?;
         if path.as_ref() != self.path
             || path.filename() != Some(MANIFEST_NAME)
-            || !valid_sha256(&self.sha256)
+            || !is_sha256(&self.sha256)
         {
             return exec_err!("Invalid shuffle manifest reference");
         }
@@ -168,7 +345,7 @@ impl ShuffleManifestRef {
     }
 }
 
-/// Version-one shuffle manifest. Winners are sorted by split ID.
+/// Shuffle manifest with winners sorted by split ID.
 ///
 /// # Public Only for Internal Use:
 ///
@@ -194,9 +371,19 @@ pub struct ShuffleManifest {
 }
 
 impl ShuffleManifest {
-    pub(super) fn validate(&self) -> Result<()> {
-        if self.schema_version != VERSION
-            || !valid_sha256(&self.upstream_plan_fingerprint)
+    pub(crate) fn decode(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let manifest: Self = serde_json::from_slice(bytes).map_err(|error| {
+            exec_datafusion_err!("Invalid shuffle manifest at {path}: {error}")
+        })?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !matches!(
+            self.schema_version,
+            SINGLE_OBJECT_VERSION | SEGMENTED_VERSION
+        ) || !is_sha256(&self.upstream_plan_fingerprint)
             || self.partitions == 0
             || (self.partitioning == ShufflePartitioning::Gather && self.partitions != 1)
         {
@@ -211,6 +398,12 @@ impl ShuffleManifest {
             if previous.is_some_and(|id| id >= winner.split_id) {
                 return exec_err!(
                     "Shuffle manifest winners must have unique ascending split IDs"
+                );
+            }
+            if self.schema_version == SINGLE_OBJECT_VERSION && !winner.segments.is_empty()
+            {
+                return exec_err!(
+                    "Shuffle manifest v1 cannot reference segmented checkpoints"
                 );
             }
             winner.validate(self.partitions)?;
@@ -262,7 +455,7 @@ impl ShuffleStageCoordinator {
         .map(|expr| expr.encode_to_vec())
         .collect();
         let manifest = ShuffleManifest {
-            schema_version: VERSION,
+            schema_version: SINGLE_OBJECT_VERSION,
             upstream_plan_fingerprint,
             schema,
             partitions: partitioning.partition_count(),
@@ -298,25 +491,11 @@ impl ShuffleStageCoordinator {
             return Ok(winner == &checkpoint);
         }
 
-        // Check the complete object once when accepting a winner. Reduce readers
-        // verify just the requested range, even for concurrently read buckets.
-        let path = stage_path(&self.stage_root, &checkpoint.object_path);
-        let object = self.store.get(&path).await?;
-        if object.meta.size != checkpoint.total_len {
-            return exec_err!(
-                "Shuffle object length does not match checkpoint at {path}"
-            );
-        }
-        let mut bytes = object.into_stream();
-        let mut sha256 = Sha256::new();
-        while let Some(chunk) = bytes.try_next().await? {
-            sha256.update(chunk);
-        }
-        if hex::encode(sha256.finalize()) != checkpoint.sha256 {
-            return exec_err!(
-                "Shuffle object checksum does not match checkpoint at {path}"
-            );
-        }
+        // Authenticate complete objects before accepting a winner. Reduce readers
+        // can then verify just the bytes they request.
+        checkpoint
+            .verify_objects(self.store.as_ref(), &self.stage_root)
+            .await?;
         self.winners.insert(split_id, checkpoint);
         Ok(true)
     }
@@ -334,6 +513,13 @@ impl ShuffleStageCoordinator {
 
         let mut manifest = self.manifest.clone();
         manifest.winners = self.winners.values().cloned().collect();
+        if manifest
+            .winners
+            .iter()
+            .any(|winner| !winner.segments.is_empty())
+        {
+            manifest.schema_version = SEGMENTED_VERSION;
+        }
         let path = self.stage_root.clone().join(MANIFEST_NAME);
         let bytes = serde_json::to_vec(&manifest).map_err(|error| {
             exec_datafusion_err!("Cannot encode shuffle manifest: {error}")
@@ -345,11 +531,4 @@ impl ShuffleStageCoordinator {
             sha256,
         })
     }
-}
-
-fn valid_sha256(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }

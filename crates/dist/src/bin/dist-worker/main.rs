@@ -21,6 +21,7 @@ use datafusion_dist::{
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+mod dag;
 mod job;
 mod local;
 mod replay;
@@ -30,6 +31,12 @@ use job::{PlanningOptions, StageJob};
 
 const USAGE: &str = "\
 dist-worker plan --sql SQL --out JOB [--table name=path] [--stage-table name=PATH] [--stage-dlq-table name=PATH] [--row-key COLUMN] [--output-root PATH]
+dist-worker plan-dag --sql SQL --out JOB --output-root PATH [--table name=PATH] [--stage-table name=PATH] [--workers N] [--read-concurrency N] [--max-attempts N] [--buffer-bytes N] [--max-put-bytes N] [--max-segment-bytes N]
+dist-worker start-dag --job JOB
+dist-worker run-dag-task --job JOB --stage-id N --task-id N --attempt-id N
+dist-worker commit-dag-task --job JOB [--receipt FILE|-]
+dist-worker finalize-dag --job JOB --stage-id N
+dist-worker cleanup-dag --job JOB
 dist-worker run-split --job JOB --split-id N --attempt-id N [--output-root PATH]
 dist-worker commit-split --job JOB [--artifact FILE|-] [--output-root PATH]
 dist-worker finalize-stage --job JOB [--output-root PATH]
@@ -43,7 +50,7 @@ fn usage() -> String {
     let usage = USAGE.to_owned();
     #[cfg(feature = "lake")]
     let usage = usage
-        + "\nplan and run-local also accept repeatable --lance-table name=PATH_OR_URI and --paimon-table name=PATH_OR_URI"
+        + "\nplan, plan-dag and run-local also accept repeatable --lance-table name=PATH_OR_URI and --paimon-table name=PATH_OR_URI"
         + "\ndist-worker backfill-lance --dataset PATH_OR_URI --stage-output-root ROOT"
         + "\ndist-worker prepare-lance-backfill --dataset PATH_OR_URI --stage-output-root ROOT --out JOB"
         + "\ndist-worker write-lance-backfill-unit --job JOB --fragment-id N --attempt-id N"
@@ -138,6 +145,9 @@ async fn run(command: &str, args: Result<Arguments>) -> Result<()> {
             let job = StageJob::plan(options).await?;
             write_json(File::create(file)?, &job)
         }
+        "plan-dag" => dag::plan_cli(args).await,
+        "start-dag" | "run-dag-task" | "commit-dag-task" | "finalize-dag"
+        | "cleanup-dag" => dag::execute_cli(command, args).await,
         "run-split" => {
             let path = args.required("--job")?;
             let root = args.flag("--output-root")?;

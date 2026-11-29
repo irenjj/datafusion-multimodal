@@ -214,6 +214,74 @@ print(result.output_rows, result.dlq_uris())
 
 Pass `execution_mode`, `pool_size`, `max_global_inflight`, and `splits_per_minute` to control dispatch through the SDK. Set `max_rpm`, `max_tpm`, `adaptive_concurrency`, `adaptive_cooldown`, and `adaptive_increase_every` to configure the feedback-based limits. The driver defaults to actor mode, and `pool_size` applies to actors. Pass table bindings through `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, or `paimon_tables`. Each accepts a name-to-path mapping or an iterable of `name=path` strings. Table names must be unique across the bindings. Pass a worker environment dictionary in `secrets` for stdin transport or a regular mode-0600 file in `secrets_file`.
 
+### Portable DAG worker and Ray
+
+Use one fresh output root per invocation and make the input and output stores
+available to every worker. Paimon table bindings require a shared local path or
+file URI. The coordinator and worker processes reconstruct S3 and Lake runtime
+bindings from their environment. Job files carry store origins and pinned scan
+assignments.
+
+```bash
+dist-worker plan-dag --table 'items=/shared/items' \
+  --sql 'SELECT kind, COUNT(*) AS n FROM items GROUP BY kind ORDER BY kind' \
+  --output-root /shared/new-run --out dag.json --workers 4
+dist-worker start-dag --job dag.json
+dist-worker run-dag-task --job dag.json --stage-id 0 --task-id 0 --attempt-id 0 > receipt.json
+dist-worker commit-dag-task --job dag.json --receipt receipt.json
+```
+
+The `df-dag-job-v1` envelope contains a topological inventory and the final
+output root. A stage has its own physical plan protobuf, Arrow schema protobuf,
+fingerprint, task count, retry policy, and write distribution and ordering.
+Input leaves identify their producer stage. A shuffle input maps physical
+partition `p` to bucket `p` or to the committed producer task `p`. A broadcast
+input reads the complete build stage. The coordinator commits only eligible
+attempts and calls `finalize-dag --stage-id N` after every task in stage `N`
+commits. Downstream bindings require those stage publications. The equivalent
+serve commands are `load_dag`, `start_dag`, `run_dag_task`, `commit_dag_task`,
+`finalize_dag`, and `cleanup_dag` under `df-worker-serve-v1`.
+
+An effectful stage claims each task once with an immutable marker before
+execution. It publishes a Parquet manifest and DLQ alongside the original
+Arrow exchange. Downstream operators use the immutable Arrow batches, including
+any error envelope fields referenced in SQL. Set `row_key` to the name of a
+unique field in that stage's schema with a non-null value on every row when
+using error envelopes. A lost effectful attempt fails the DAG. A downstream
+attempt can retry against the same committed input. The final stage publishes
+through the standard Parquet sink and is readable with `query-stage` or
+`StageResult.load(output_root)`.
+
+```python
+from stage_sdk import run_dag
+
+result = run_dag(
+    sql="SELECT kind, COUNT(*) AS n FROM items GROUP BY kind ORDER BY kind",
+    tables={"items": "/shared/items"},
+    output_root="/shared/new-ray-run",
+    execution_mode="actor",
+    pool_size=4,
+    concurrency=4,
+)
+```
+
+Actor mode shares the worker pool across stages. Task mode starts a separate
+worker process per Ray task. Local mode runs worker processes without Ray.
+Split and inference admission and AIMD share one coordinator across stages.
+Use either `pool_size` or its alias `worker_pool` in actor mode. `result.stages`
+lists the stage IDs, plan fingerprints, manifest paths and available counts.
+Opt in to `cleanup_intermediate_shuffle` to retire pure shuffle data after the
+final publication. Checkpointed inference stages and their DLQ remain readable.
+The retirement inventory remains available for retrying interrupted deletions.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --all-features \
+  --test shuffle_dag --test worker -E 'test(dag::)'
+python3.10 -B -m unittest discover -s crates/dist/python -v
+DIST_WORKER_DAG_E2E=/absolute/path/dist-worker \
+  python3.10 -B -m unittest discover -s crates/dist/python -p test_dag.py -v
+```
+
 ### Lake stage bindings
 
 Build `dist-worker` with `--features lake` to plan Lance and Paimon scans. Add `s3` for `s3://bucket/dataset.lance` and `ai-http` for HTTP inference. Use repeatable `--lance-table name=PATH_OR_URI` or `--paimon-table name=PATH_OR_URI` with `plan` or `run-local`. The Ray driver accepts both flags. For a daemon, send `plan` with an `options` object containing `sql`, optional `output_root` and `sink.row_key`, and any binding arrays `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, `paimon_tables`. Pass the returned stage job to `load_job` or write it as the stateless worker's job file.
@@ -619,18 +687,58 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai -
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --all-features --test shuffle_dag
 ```
 
-Each map attempt writes one create-only `attempts/split-<16hex>-attempt-<4hex>/shuffle.arrow`
-object. Its nonempty buckets contain independent Arrow IPC streams in bucket order.
-The sink spills encoded bucket bytes to local disk above the configured buffer budget.
-The separate single-PUT limit caps the assembled payload. The writer defaults to
-uncompressed IPC and checks the linked Arrow writer when LZ4 or Zstandard is selected.
+### Segmented shuffle
 
-A coordinator verifies each accepted object's byte length and SHA-256 and publishes
-`SHUFFLE_MANIFEST.json` after all winners arrive. A worker verifies the manifest digest
-before decoding a read operator. Reduce streams verify the requested range checksum
-and row count. Empty ranges make zero requests. Ordered merges poll one stream per
-winner. The concurrency bound applies to range requests, and ordered merge cursors
-may retain fetched ranges while other streams advance.
+Each map attempt concatenates its nonempty Arrow IPC bucket streams in bucket order.
+`ShuffleWriteOptions::max_segment_bytes` defaults to 64 MiB and accepts 512 bytes
+through 5 GiB. `max_put_bytes` caps each payload and defaults to 128 MiB. A PUT cap
+below 512 bytes permits one object per attempt. Larger attempts use up to 65,536
+objects in `attempts/split-<16hex>-attempt-<4hex>/shuffle-<4hex>.arrow`. An attempt
+that fits in one PUT writes `shuffle.arrow`, including a zero-byte attempt.
+The sink spills encoded buckets above `buffer_bytes` and assembles at most one
+segment payload at a time. Every object uses a single create-only PUT and an
+identical retry verifies the existing bytes. A failed PUT can leave earlier segments
+to be retried or collected. The sink returns a checkpoint only after every PUT succeeds.
+
+The coordinator verifies the length and SHA-256 of each accepted object and
+publishes `SHUFFLE_MANIFEST.json` after all winners arrive. New manifests with one
+object per winner use v1. A manifest with segmented winners uses v2 and can also
+reference v1 checkpoints. A segmented checkpoint records ordered objects and each
+bucket's ordered slices, with slice offsets relative to their objects and the row
+count on the last slice. Both the bucket and its slices carry checksums.
+
+A worker authenticates the manifest digest and checks the object's size, the
+requested bytes and the bucket checksum. It presents the slices in order to Arrow
+IPC so a message can span storage objects. IPC metadata row totals are checked
+before emitting the first batch. Empty buckets make zero range requests. The HTTP
+request concurrency bound applies across readers, and a cursor can retain the
+fetched slices for its bucket while other streams advance.
+
+### Shuffle and DAG garbage collection
+
+`gc-stage --output-root <root> [--dry-run]` accepts a finalized stage or a run
+containing stages as immediate children or under `stages/<fingerprint>/`. Exactly
+one `STAGE_MANIFEST.json` or `SHUFFLE_MANIFEST.json` identifies each finalized stage.
+GC validates all discovered stages and checks local paths for symlink escapes
+before deletion starts. Parquet stages collect `data.parquet` and `dlq.parquet`
+orphan attempt objects. Shuffle stages also collect `shuffle.arrow` and canonical
+`shuffle-<4hex>.arrow` orphan attempt objects. Winners, manifests, markers and
+`_replay/` are preserved. GC skips unknown names, noncanonical attempt IDs and
+nested attempt files. After deletion, GC reads back Parquet outputs and
+authenticates the shuffle manifest it validated during preflight.
+
+The report includes `stage_count`. Counts and byte totals cover all processed stages.
+Candidate paths are relative to the stage for single-stage runs and relative to
+the supplied root for runs that process multiple stages.
+
+### Lake plan errors for S3
+
+Dist reports validated DataFusion `Plan` reasons on S3 datasets with the operation
+and dataset path. The reason must fit the 256-byte ASCII allowlist and pass checks
+for URL schemes, encoded URL components and credential markers. Unsafe reasons
+return the `Plan` category alone.
+
+### Local DAG execution
 
 The local runner leases one output partition per task. Hash join reducers bind both
 matching buckets. Collect-left joins read a shared build materialization. When a join

@@ -29,8 +29,8 @@ pub use codec::{
     NamedPhysicalExtensionCodec,
 };
 pub use dag::{
-    DagFaults, DagOptions, DagRunResult, DagStage, ExecutionDag, LocalDagRunner, StageId,
-    plan_dag,
+    DagExecutor, DagFaults, DagOptions, DagPlan, DagRunResult, DagStage, DagStageResult,
+    DagTask, DagTaskReceipt, ExecutionDag, LocalDagRunner, StageId, plan_dag,
 };
 pub use gc::{GcReport, gc_stage};
 #[cfg(feature = "lake")]
@@ -59,7 +59,8 @@ pub use scheduler::{
 pub use shuffle::{
     BroadcastReadCodec, BroadcastStageExec, ConsolidatedShuffleSink, ShuffleCompression,
     ShuffleManifest, ShuffleManifestRef, ShufflePartitionExec, ShufflePartitionRange,
-    ShufflePartitioning, ShuffleReadCodec, ShuffleSplitCheckpoint,
-    ShuffleStageCoordinator, ShuffleStageReader, ShuffleWriteOptions,
+    ShufflePartitionSlice, ShufflePartitioning, ShuffleReadCodec, ShuffleSegment,
+    ShuffleSplitCheckpoint, ShuffleStageCoordinator, ShuffleStageReader,
+    ShuffleWriteOptions,
 };
 pub use sink::{AttemptArtifact, ParquetSplitSink, SinkOptions, StageManifest};

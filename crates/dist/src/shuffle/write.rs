@@ -3,7 +3,7 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,10 +26,14 @@ use object_store::{ObjectStore, PutPayloadMut};
 use sha2::{Digest, Sha256};
 
 use super::{
-    IPC_END, MAX_SINGLE_PUT_BYTES, ShufflePartitionRange, ShufflePartitioning,
-    ShuffleSplitCheckpoint, attempt_path, checksum,
+    IPC_END, MAX_SEGMENTS, MAX_SINGLE_PUT_BYTES, ShufflePartitionRange,
+    ShufflePartitionSlice, ShufflePartitioning, ShuffleSegment, ShuffleSplitCheckpoint,
+    attempt_path, checksum, segment_path,
 };
 use crate::sink::{stage_path, write_immutable};
+
+// Enough room for a typical small IPC stream. Large messages may span segments.
+const MIN_SEGMENT_BYTES: u64 = 512;
 
 /// Compression for the Arrow IPC streams. Availability depends on Cargo feature unification.
 ///
@@ -89,8 +93,11 @@ pub struct ShuffleWriteOptions {
     /// Total encoded bucket bytes retained in memory while ingesting batches.
     /// Zero spills all nonempty buckets. IPC encoding may also allocate scratch for one batch.
     pub buffer_bytes: usize,
-    /// Hard limit on the assembled single PUT, whose payload is resident in memory.
+    /// Hard limit on each single PUT, including when below `max_segment_bytes`.
+    /// A limit below 512 bytes only permits single-object attempts.
     pub max_put_bytes: u64,
+    /// Maximum bytes per segment, including portions of IPC framing and batches.
+    pub max_segment_bytes: u64,
     /// Requested IPC compression. Unavailable codecs cause a construction error.
     pub compression: ShuffleCompression,
 }
@@ -100,12 +107,30 @@ impl Default for ShuffleWriteOptions {
         Self {
             buffer_bytes: 8 * 1024 * 1024,
             max_put_bytes: 128 * 1024 * 1024,
+            max_segment_bytes: 64 * 1024 * 1024,
             compression: ShuffleCompression::Uncompressed,
         }
     }
 }
 
-/// Writes all buckets of one map attempt to one immutable object.
+impl ShuffleWriteOptions {
+    fn segment_limit(self) -> u64 {
+        self.max_segment_bytes.min(self.max_put_bytes)
+    }
+
+    pub(crate) fn validate_segment_limit(self) -> Result<()> {
+        if !(MIN_SEGMENT_BYTES..=MAX_SINGLE_PUT_BYTES).contains(&self.max_segment_bytes)
+            || usize::try_from(self.max_segment_bytes).is_err()
+        {
+            return plan_err!(
+                "Shuffle segment limit must be in {MIN_SEGMENT_BYTES}..={MAX_SINGLE_PUT_BYTES} bytes and fit the target address space"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Writes all buckets of a map attempt to immutable objects in bucket order.
 ///
 /// # Public Only for Internal Use:
 ///
@@ -136,6 +161,7 @@ impl ConsolidatedShuffleSink {
                 "Shuffle single PUT limit must be in 1..={MAX_SINGLE_PUT_BYTES} bytes"
             );
         }
+        options.validate_segment_limit()?;
         // Validate the IPC schema also for splits that never produce a batch.
         StreamWriter::try_new(io::sink(), &schema)?;
         Ok(Self {
@@ -205,17 +231,24 @@ impl ConsolidatedShuffleSink {
             }
         }
 
-        let (payload, partitions, sha256) = buffers.finish()?;
-        let object_path = attempt_path(split_id, attempt_id);
+        buffers.finish(self, split_id, attempt_id).await
+    }
+
+    async fn write_segment(
+        &self,
+        split_id: u64,
+        attempt_id: u32,
+        index: usize,
+        payload: PutPayloadMut,
+        sha256: String,
+    ) -> Result<ShuffleSegment> {
+        let object_path = segment_path(split_id, attempt_id, index);
         let path = stage_path(&self.stage_root, &object_path);
-        let total_len = payload.content_length() as u64;
+        let len = payload.content_length() as u64;
         write_immutable(self.store.as_ref(), &path, payload.freeze(), &sha256).await?;
-        Ok(ShuffleSplitCheckpoint {
-            split_id,
-            attempt_id,
+        Ok(ShuffleSegment {
             object_path,
-            total_len,
-            partitions,
+            len,
             sha256,
         })
     }
@@ -242,12 +275,22 @@ impl<'a> Buckets<'a> {
         let schema_header = generator
             .schema_to_bytes_with_dictionary_tracker(schema, &mut tracker, options)
             .ipc_message;
+        let segment_limit = limits.segment_limit();
+        let (max_len, limit) = if segment_limit < MIN_SEGMENT_BYTES {
+            (limits.max_put_bytes, "single PUT limit")
+        } else {
+            (
+                segment_limit * MAX_SEGMENTS as u64,
+                "segmented attempt limit",
+            )
+        };
         Self {
             buckets: (0..partitions).map(|_| Bucket::default()).collect(),
             budget: Budget {
                 remaining: limits.buffer_bytes,
                 len: 0,
-                max_len: limits.max_put_bytes,
+                max_len,
+                limit,
                 spill: SpillDirectory::default(),
             },
             options,
@@ -299,34 +342,121 @@ impl<'a> Buckets<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(PutPayloadMut, Vec<ShufflePartitionRange>, String)> {
-        let mut payload = PutPayloadMut::new();
-        let mut ranges = Vec::with_capacity(self.buckets.len());
-        let mut hash = Sha256::new();
-        for (index, mut bucket) in self.buckets.into_iter().enumerate() {
+    async fn finish(
+        mut self,
+        sink: &ConsolidatedShuffleSink,
+        split_id: u64,
+        attempt_id: u32,
+    ) -> Result<ShuffleSplitCheckpoint> {
+        for (index, bucket) in self.buckets.iter_mut().enumerate() {
             if bucket.rows != 0 {
                 BucketWriter {
-                    bucket: &mut bucket,
+                    bucket,
                     budget: &mut self.budget,
                     index,
                     file: None,
                 }
                 .write_all(&IPC_END)?;
             }
-            let rows = bucket.rows;
-            let bytes = bucket.into_bytes()?;
-            ranges.push(ShufflePartitionRange {
-                offset: payload.content_length() as u64,
-                len: bytes.len() as u64,
-                rows,
-                sha256: checksum(&bytes),
-            });
-            if !bytes.is_empty() {
-                hash.update(&bytes);
-                payload.push(bytes.into());
-            }
         }
-        Ok((payload, ranges, hex::encode(hash.finalize())))
+
+        let total_len = self.budget.len;
+        let segment_limit = sink.options.segment_limit();
+        let segmented = total_len > segment_limit;
+        let mut segments = Vec::new();
+        let mut partitions = Vec::with_capacity(self.buckets.len());
+        let mut payload = PutPayloadMut::new();
+        let mut attempt_hash = Sha256::new();
+        let mut segment_hash = Sha256::new();
+        let mut logical_offset = 0;
+        for bucket in self.buckets {
+            let rows = bucket.rows;
+            let len = bucket.len;
+            let mut bytes = bucket.into_reader()?;
+            let mut remaining = len;
+            let mut bucket_hash = Sha256::new();
+            let mut slices = Vec::new();
+            while remaining != 0 {
+                let offset = payload.content_length() as u64;
+                let slice_len = remaining.min(segment_limit - offset);
+                let mut slice = Vec::new();
+                slice
+                    .try_reserve_exact(slice_len as usize)
+                    .map_err(|error| {
+                        exec_datafusion_err!(
+                            "Cannot allocate shuffle PUT payload: {error}"
+                        )
+                    })?;
+                slice.resize(slice_len as usize, 0);
+                bytes.read_exact(&mut slice)?;
+                remaining -= slice_len;
+                attempt_hash.update(&slice);
+                bucket_hash.update(&slice);
+                if segmented {
+                    segment_hash.update(&slice);
+                    slices.push(ShufflePartitionSlice {
+                        segment_idx: segments.len(),
+                        offset,
+                        len: slice_len,
+                        rows: if remaining == 0 { rows } else { 0 },
+                        sha256: checksum(&slice),
+                    });
+                }
+                payload.push(slice.into());
+                if segmented && offset + slice_len == segment_limit {
+                    segments.push(
+                        sink.write_segment(
+                            split_id,
+                            attempt_id,
+                            segments.len(),
+                            std::mem::take(&mut payload),
+                            hex::encode(segment_hash.finalize_reset()),
+                        )
+                        .await?,
+                    );
+                }
+            }
+            partitions.push(ShufflePartitionRange {
+                offset: logical_offset,
+                len,
+                rows,
+                sha256: hex::encode(bucket_hash.finalize()),
+                slices,
+            });
+            logical_offset += len;
+        }
+
+        let sha256 = hex::encode(attempt_hash.finalize());
+        let object_path = if segmented {
+            if payload.content_length() != 0 {
+                segments.push(
+                    sink.write_segment(
+                        split_id,
+                        attempt_id,
+                        segments.len(),
+                        payload,
+                        hex::encode(segment_hash.finalize()),
+                    )
+                    .await?,
+                );
+            }
+            String::new()
+        } else {
+            let relative = attempt_path(split_id, attempt_id);
+            let path = stage_path(&sink.stage_root, &relative);
+            write_immutable(sink.store.as_ref(), &path, payload.freeze(), &sha256)
+                .await?;
+            relative
+        };
+        Ok(ShuffleSplitCheckpoint {
+            split_id,
+            attempt_id,
+            object_path,
+            total_len,
+            partitions,
+            sha256,
+            segments,
+        })
     }
 }
 
@@ -339,24 +469,15 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn into_bytes(self) -> Result<Vec<u8>> {
+    fn into_reader(self) -> Result<Box<dyn Read + Send>> {
         if let Some(path) = &self.spill {
-            let len = usize::try_from(self.len).map_err(|_| {
-                exec_datafusion_err!("Shuffle spill cannot fit in a single PUT")
-            })?;
-            let mut bytes = Vec::new();
-            bytes.try_reserve_exact(len).map_err(|error| {
-                exec_datafusion_err!("Cannot allocate shuffle PUT payload: {error}")
-            })?;
-            File::open(path)?
-                .take(self.len + 1)
-                .read_to_end(&mut bytes)?;
-            if bytes.len() != len {
+            let file = File::open(path)?;
+            if file.metadata()?.len() != self.len {
                 return exec_err!("Shuffle spill size changed before upload");
             }
-            return Ok(bytes);
+            return Ok(Box::new(file));
         }
-        Ok(self.data)
+        Ok(Box::new(Cursor::new(self.data)))
     }
 }
 
@@ -364,6 +485,7 @@ struct Budget {
     remaining: usize,
     len: u64,
     max_len: u64,
+    limit: &'static str,
     spill: SpillDirectory,
 }
 
@@ -379,8 +501,8 @@ impl Write for BucketWriter<'_> {
         let len = data.len() as u64;
         if len > self.budget.max_len - self.budget.len {
             return Err(io::Error::other(format!(
-                "Shuffle attempt exceeds the single PUT limit of {} bytes",
-                self.budget.max_len,
+                "Shuffle attempt exceeds the {} of {} bytes",
+                self.budget.limit, self.budget.max_len,
             )));
         }
 

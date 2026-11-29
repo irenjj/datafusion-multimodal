@@ -117,71 +117,8 @@ impl StageJob {
             .as_deref()
             .map(Location::parse)
             .transpose()?;
-        #[cfg(feature = "lake")]
-        let lake = !options.lance_tables.is_empty() || !options.paimon_tables.is_empty();
-        #[cfg(not(feature = "lake"))]
-        let lake = false;
-        let ctx = session(lake)?;
-        let bindings = options.bindings(&ctx)?;
-        for origin in &input_stores {
-            Location::parse(origin)?.register(&ctx)?;
-        }
-        #[cfg(feature = "lake")]
-        let mut lance_bindings = Vec::new();
-        for (flag, name, source) in bindings {
-            source.register_input(&ctx, &mut input_stores)?;
-            match flag {
-                "--table" => {
-                    ctx.register_parquet(
-                        name,
-                        source.input_path()?,
-                        ParquetReadOptions::default(),
-                    )
-                    .await?;
-                }
-                #[cfg(feature = "lake")]
-                "--lance-table" => lance_bindings.push((name, source)),
-                #[cfg(feature = "lake")]
-                "--paimon-table" => {
-                    let table = PaimonReadOnlyTable::open_path(
-                        source.0.as_str(),
-                        None,
-                        &LakeTableOptions::default(),
-                    )
-                    .await?;
-                    ctx.register_table(name, Arc::new(table))?;
-                }
-                _ => {
-                    let stage = source.open_stage(&ctx).await?;
-                    let provider = if flag == "--stage-dlq-table" {
-                        stage.dlq_table()
-                    } else {
-                        stage.data_table()
-                    };
-                    ctx.register_table(name, provider)?;
-                }
-            }
-        }
-        #[cfg(feature = "lake")]
-        if lake {
-            let stores = lake_object_stores(&ctx, &input_stores)?;
-            register_lake_runtime(&ctx, &stores);
-            for (name, source) in lance_bindings {
-                let table = LanceReadOnlyTable::open_with_stores(
-                    source.0.as_str(),
-                    None,
-                    &LakeTableOptions::default(),
-                    &stores,
-                )
-                .await?;
-                ctx.register_table(name, Arc::new(table))?;
-            }
-        }
-        let plan = ctx
-            .sql_with_options(&options.sql, read_only_sql())
-            .await?
-            .create_physical_plan()
-            .await?;
+        let lake = options.lake();
+        let plan = options.physical_plan(&mut input_stores, None).await?;
         if let Some(input) = replay_input {
             input.validate_replay_scan(plan.as_ref())?;
         }
@@ -248,21 +185,7 @@ impl StageJob {
         &self,
         open_store: impl Fn(&Location) -> Result<Arc<dyn ObjectStore>>,
     ) -> Result<LocalWorker> {
-        let ctx = session(self.lake)?;
-        for origin in &self.input_stores {
-            let location = Location::parse(origin)?;
-            if location.origin() != origin
-                || location.0.scheme() != "s3"
-                || !matches!(location.0.path(), "" | "/")
-            {
-                return plan_err!("Unsupported object store binding in stage job");
-            }
-            ctx.register_object_store(&location.0, open_store(&location)?);
-        }
-        #[cfg(feature = "lake")]
-        if self.lake {
-            register_lake_runtime(&ctx, &lake_object_stores(&ctx, &self.input_stores)?);
-        }
+        let ctx = worker_context(self.lake, &self.input_stores, None, open_store)?;
         Ok(LocalWorker::with_context(ctx).with_codecs(codecs()?))
     }
 
@@ -310,6 +233,81 @@ impl StageJob {
 }
 
 impl PlanningOptions {
+    pub(super) fn lake(&self) -> bool {
+        #[cfg(feature = "lake")]
+        return !self.lance_tables.is_empty() || !self.paimon_tables.is_empty();
+        #[cfg(not(feature = "lake"))]
+        false
+    }
+
+    pub(super) async fn physical_plan(
+        &self,
+        input_stores: &mut BTreeSet<String>,
+        dag_workers: Option<usize>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let lake = self.lake();
+        let ctx = session(lake, dag_workers)?;
+        let bindings = self.bindings(&ctx)?;
+        for origin in &*input_stores {
+            Location::parse(origin)?.register(&ctx)?;
+        }
+        #[cfg(feature = "lake")]
+        let mut lance_bindings = Vec::new();
+        for (flag, name, source) in bindings {
+            source.register_input(&ctx, input_stores)?;
+            match flag {
+                "--table" => {
+                    ctx.register_parquet(
+                        name,
+                        source.input_path()?,
+                        ParquetReadOptions::default(),
+                    )
+                    .await?;
+                }
+                #[cfg(feature = "lake")]
+                "--lance-table" => lance_bindings.push((name, source)),
+                #[cfg(feature = "lake")]
+                "--paimon-table" => {
+                    let table = PaimonReadOnlyTable::open_path(
+                        source.0.as_str(),
+                        None,
+                        &LakeTableOptions::default(),
+                    )
+                    .await?;
+                    ctx.register_table(name, Arc::new(table))?;
+                }
+                _ => {
+                    let stage = source.open_stage(&ctx).await?;
+                    let provider = if flag == "--stage-dlq-table" {
+                        stage.dlq_table()
+                    } else {
+                        stage.data_table()
+                    };
+                    ctx.register_table(name, provider)?;
+                }
+            }
+        }
+        #[cfg(feature = "lake")]
+        if lake {
+            let stores = lake_object_stores(&ctx, input_stores)?;
+            register_lake_runtime(&ctx, &stores);
+            for (name, source) in lance_bindings {
+                let table = LanceReadOnlyTable::open_with_stores(
+                    source.0.as_str(),
+                    None,
+                    &LakeTableOptions::default(),
+                    &stores,
+                )
+                .await?;
+                ctx.register_table(name, Arc::new(table))?;
+            }
+        }
+        ctx.sql_with_options(&self.sql, read_only_sql())
+            .await?
+            .create_physical_plan()
+            .await
+    }
+
     fn bindings(
         &self,
         ctx: &SessionContext,
@@ -545,6 +543,10 @@ impl Location {
         &self.0[..Position::BeforePath]
     }
 
+    pub(super) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
     pub(super) fn input_path(&self) -> Result<String> {
         if self.0.scheme() == "file" {
             let path = self
@@ -620,16 +622,25 @@ impl Location {
     }
 
     pub(super) fn child_directory(&self, path: &StorePath) -> Result<Self> {
+        let mut child = self.child(path)?;
+        child
+            .0
+            .path_segments_mut()
+            .expect("validated hierarchical URL")
+            .push("");
+        Ok(child)
+    }
+
+    pub(super) fn child(&self, path: &StorePath) -> Result<Self> {
         let root = self.store_path()?;
         let parts = path.prefix_match(&root).ok_or_else(|| {
-            plan_datafusion_err!("Replay workspace is outside its output root")
+            plan_datafusion_err!("Child path is outside its output root")
         })?;
         let mut url = self.0.clone();
         url.path_segments_mut()
             .expect("validated hierarchical URL")
             .pop_if_empty()
-            .extend(parts.map(|part| part.as_ref().to_owned()))
-            .push("");
+            .extend(parts.map(|part| part.as_ref().to_owned()));
         Ok(Self(url))
     }
 
@@ -671,7 +682,7 @@ impl Location {
             .with_bucket_name(self.0.host_str().expect("S3 locations have a bucket")))
     }
 
-    fn store(&self) -> Result<Arc<dyn ObjectStore>> {
+    pub(super) fn store(&self) -> Result<Arc<dyn ObjectStore>> {
         Ok(match self.0.scheme() {
             "file" => Arc::new(LocalFileSystem::new()),
             #[cfg(feature = "s3")]
@@ -680,18 +691,61 @@ impl Location {
         })
     }
 
+    pub(super) fn dag_store(&self, ctx: &SessionContext) -> Result<Arc<dyn ObjectStore>> {
+        if self.0.scheme() == "file" {
+            return Ok(Arc::new(
+                LocalFileSystem::new().with_automatic_cleanup(true),
+            ));
+        }
+        ctx.runtime_env().object_store(&self.store_url()?)
+    }
+
     fn sink(&self, stage: &StagePlan, options: &SinkOptions) -> Result<ParquetSplitSink> {
         ParquetSplitSink::try_new(self.store()?, &self.store_path()?, stage, options)
     }
 }
 
-fn session(lake: bool) -> Result<SessionContext> {
+pub(super) fn worker_context(
+    lake: bool,
+    input_stores: &BTreeSet<String>,
+    dag_workers: Option<usize>,
+    open_store: impl Fn(&Location) -> Result<Arc<dyn ObjectStore>>,
+) -> Result<SessionContext> {
+    let ctx = session(lake, dag_workers)?;
+    for origin in input_stores {
+        let location = Location::parse(origin)?;
+        if location.origin() != origin
+            || location.0.scheme() != "s3"
+            || !matches!(location.0.path(), "" | "/")
+        {
+            return plan_err!("Unsupported object store binding in stage job");
+        }
+        ctx.register_object_store(&location.0, open_store(&location)?);
+    }
+    #[cfg(feature = "lake")]
+    if lake {
+        register_lake_runtime(&ctx, &lake_object_stores(&ctx, input_stores)?);
+    }
+    Ok(ctx)
+}
+
+fn session(lake: bool, dag_workers: Option<usize>) -> Result<SessionContext> {
     #[cfg(not(feature = "ai-http"))]
     if std::env::var_os(PROVIDERS_ENV).is_some() {
         return plan_err!("{PROVIDERS_ENV} requires the ai-http feature");
     }
-    let mut config = SessionConfig::new().with_target_partitions(1);
+    let mut config =
+        SessionConfig::new().with_target_partitions(dag_workers.unwrap_or(1));
     config.options_mut().optimizer.repartition_file_scans = false;
+    if dag_workers.is_some() {
+        // Detached partitions cannot share dynamic filter producers.
+        config
+            .options_mut()
+            .optimizer
+            .enable_dynamic_filter_pushdown = false;
+        // Planning serially keeps scan-limit file discovery stable for a listing.
+        config = config.set_usize("datafusion.execution.meta_fetch_concurrency", 1);
+    }
     #[cfg(feature = "ai")]
     {
         let runtime = Arc::new(RuntimeEnv::default());
@@ -720,7 +774,7 @@ fn session(lake: bool) -> Result<SessionContext> {
     }
 }
 
-fn codecs() -> Result<DistCodecs> {
+pub(super) fn codecs() -> Result<DistCodecs> {
     let codecs = DistCodecs::default();
     #[cfg(feature = "ai")]
     let codecs = {
@@ -888,7 +942,7 @@ mod s3_tests {
         use lance_table_runtime::{InsertBuilder, WriteParams};
         use object_store::ObjectStoreExt;
 
-        let ctx = session(true)?;
+        let ctx = session(true, None)?;
         let location = Location::parse("s3://lance-fixture/source%20data.lance")?;
         ctx.register_object_store(&location.0, store.clone());
         let input_stores = BTreeSet::from([location.origin().to_owned()]);
@@ -1137,7 +1191,7 @@ mod tests {
     #[tokio::test]
     async fn media_resolver_sees_stores_registered_after_session_creation() -> Result<()>
     {
-        let ctx = session(false)?;
+        let ctx = session(false, None)?;
         let resolver = ctx
             .state()
             .config()

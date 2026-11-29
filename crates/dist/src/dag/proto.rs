@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
+// SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
+
+use std::sync::Arc;
+
+use datafusion::arrow::datatypes::Schema;
+use datafusion::common::{Result, plan_err};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::ExecutionPlan;
+use datafusion_proto::physical_plan::{
+    DefaultPhysicalProtoConverter, PhysicalExtensionCodec, PhysicalPlanDecodeContext,
+    PhysicalPlanNodeExt, PhysicalProtoConverterExtension,
+};
+use datafusion_proto::protobuf::{
+    PhysicalExprNode, PhysicalPlanNode, physical_plan_node::PhysicalPlanType,
+};
+use prost::{Message, encoding::bytes};
+
+use crate::fingerprint::{encode_plan, encode_schema};
+
+pub(super) struct DagProtoConverter;
+
+impl PhysicalProtoConverterExtension for DagProtoConverter {
+    fn proto_to_execution_plan(
+        &self,
+        proto: &PhysicalPlanNode,
+        ctx: &PhysicalPlanDecodeContext<'_>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        use PhysicalPlanType::*;
+        match &proto.physical_plan_type {
+            Some(
+                ParquetScan(_)
+                | Empty(_)
+                | Projection(_)
+                | GlobalLimit(_)
+                | LocalLimit(_)
+                | Aggregate(_)
+                | HashJoin(_)
+                | Sort(_)
+                | CoalesceBatches(_)
+                | Filter(_)
+                | SortPreservingMerge(_),
+            ) => self.default_proto_to_execution_plan(proto, ctx),
+            Some(Extension(extension)) if extension.plan_name.is_none() => {
+                self.default_proto_to_execution_plan(proto, ctx)
+            }
+            _ => plan_err!("Unsupported physical plan node in DAG template"),
+        }
+    }
+
+    fn execution_plan_to_proto(
+        &self,
+        plan: &Arc<dyn ExecutionPlan>,
+        codec: &dyn PhysicalExtensionCodec,
+    ) -> Result<PhysicalPlanNode> {
+        #[cfg(feature = "lake")]
+        if let Some(proto) = super::lake::encode(plan)? {
+            return Ok(proto);
+        }
+        PhysicalPlanNode::try_from_physical_plan_with_converter(
+            Arc::clone(plan),
+            codec,
+            self,
+        )
+    }
+
+    fn proto_to_physical_expr(
+        &self,
+        proto: &PhysicalExprNode,
+        schema: &Schema,
+        ctx: &PhysicalPlanDecodeContext<'_>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        self.default_proto_to_physical_expr(proto, schema, ctx)
+    }
+
+    fn physical_expr_to_proto(
+        &self,
+        expr: &Arc<dyn PhysicalExpr>,
+        codec: &dyn PhysicalExtensionCodec,
+    ) -> Result<PhysicalExprNode> {
+        DefaultPhysicalProtoConverter {}.physical_expr_to_proto(expr, codec)
+    }
+}
+
+// Keep the DataFusion wire tags while serializing schema metadata in key order
+// through every supported DAG operator. Dynamic filters have no consumers in
+// the lowered plan, and their IDs are allocated afresh on each plan.
+pub(super) fn encode_stage_plan(plan: PhysicalPlanNode) -> Vec<u8> {
+    use PhysicalPlanType::*;
+    let mut node = Vec::new();
+    let tag = match plan.physical_plan_type {
+        Some(Empty(mut empty)) => {
+            schema(1, empty.schema.take(), &mut node);
+            empty.encode_raw(&mut node);
+            3
+        }
+        Some(Projection(mut projection)) => {
+            child(1, projection.input.take().map(|n| *n), &mut node);
+            schema(4, projection.schema.take(), &mut node);
+            projection.encode_raw(&mut node);
+            4
+        }
+        Some(GlobalLimit(mut limit)) => {
+            child(1, limit.input.take().map(|n| *n), &mut node);
+            limit.encode_raw(&mut node);
+            6
+        }
+        Some(LocalLimit(mut limit)) => {
+            child(1, limit.input.take().map(|n| *n), &mut node);
+            limit.encode_raw(&mut node);
+            7
+        }
+        Some(Aggregate(mut aggregate)) => {
+            child(4, aggregate.input.take().map(|n| *n), &mut node);
+            schema(7, aggregate.input_schema.take(), &mut node);
+            schema(14, aggregate.schema.take(), &mut node);
+            aggregate.dynamic_filter = None;
+            aggregate.encode_raw(&mut node);
+            8
+        }
+        Some(HashJoin(mut join)) => {
+            child(1, join.left.take().map(|n| *n), &mut node);
+            child(2, join.right.take().map(|n| *n), &mut node);
+            if let Some(mut filter) = join.filter.take() {
+                let mut encoded = Vec::new();
+                schema(3, filter.schema.take(), &mut encoded);
+                filter.encode_raw(&mut encoded);
+                bytes::encode(8, &encoded, &mut node);
+            }
+            join.dynamic_filter = None;
+            join.encode_raw(&mut node);
+            9
+        }
+        Some(Sort(mut sort)) => {
+            child(1, sort.input.take().map(|n| *n), &mut node);
+            sort.dynamic_filter = None;
+            sort.encode_raw(&mut node);
+            10
+        }
+        Some(CoalesceBatches(mut coalesce)) => {
+            child(1, coalesce.input.take().map(|n| *n), &mut node);
+            coalesce.encode_raw(&mut node);
+            11
+        }
+        Some(Filter(mut filter)) => {
+            child(1, filter.input.take().map(|n| *n), &mut node);
+            filter.encode_raw(&mut node);
+            12
+        }
+        Some(Extension(mut extension)) => {
+            for input in std::mem::take(&mut extension.inputs) {
+                child(2, Some(input), &mut node);
+            }
+            extension.encode_raw(&mut node);
+            18
+        }
+        Some(SortPreservingMerge(mut merge)) => {
+            child(1, merge.input.take().map(|n| *n), &mut node);
+            merge.encode_raw(&mut node);
+            21
+        }
+        _ => return encode_plan(plan),
+    };
+    let mut bytes = Vec::new();
+    bytes::encode(tag, &node, &mut bytes);
+    bytes
+}
+
+fn child(tag: u32, node: Option<PhysicalPlanNode>, output: &mut Vec<u8>) {
+    if let Some(node) = node {
+        bytes::encode(tag, &encode_stage_plan(node), output);
+    }
+}
+
+fn schema(
+    tag: u32,
+    schema: Option<datafusion_proto::protobuf::Schema>,
+    output: &mut Vec<u8>,
+) {
+    if let Some(schema) = schema {
+        bytes::encode(tag, &encode_schema(schema), output);
+    }
+}

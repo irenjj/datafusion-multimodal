@@ -59,6 +59,17 @@ Update this index in the same PR whenever a test family is added, moved, or chan
 | Distributed stage GC                      | Unsafe deletion, corrupted winners, lost replay reservations, unreadable output and broken Lance backfill                      | `datafusion-dist` / library, `worker`, Python         | pr      | In-memory store, Parquet, symlinks and a Lance deletion vector                                                                                 | [Rust and Python replay](VERIFICATION.md#distributed-parquet-worker)                                                    | Checksum and Parquet scans                     |
 | AI DataFrame and SQL assembly             | AI session wiring, typed Struct output, Arrow extension metadata and per-row error diagnostics                                 | `datafusion-ai` / `ai_assembly`                       | pr      | `session` and a [composed fixture](../crates/ai/tests/ai_assembly/mod.rs)                                                                      | `cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session --test ai_assembly`                  | First core compile                             |
 
+## Portable DAG worker
+
+The `worker` binary tests cover deterministic job bytes, strict schema
+validation, fresh process replay, serve publication and retirement, and pinned
+Lake scans. The `shuffle_dag` tests compare transported multi-input joins and
+a retry after a committed inference stage with native SQL. Python tests cover
+a shared quota and AIMD clock, failure retention, actor and task execution in
+local Ray, and Parquet and DLQ readback. The Ray lane exercises aggregation,
+broadcast and partitioned joins, and anti-join through mock inference and Top-K.
+See [portable DAG worker verification](VERIFICATION.md#portable-dag-worker-and-ray).
+
 ## Shuffle and local DAG
 
 `datafusion-dist` / `shuffle_dag` uses generated Parquet, an in-memory counting store,
@@ -67,3 +78,10 @@ membership, conditional writes, range integrity and request bounds, manifest
 publication, physical codec transport, and SQL differential execution. The
 `ai` lane adds inference-count checks after aggregate and broadcast-probe retries.
 See [shuffle and local DAG verification](VERIFICATION.md#shuffle-and-local-dag).
+
+`shuffle_dag` covers an IPC batch crossing the default 64 MiB segment boundary,
+shared segment objects, empty buckets, v1 compatibility, segment retries and
+corruption detected before a limited read emits data. The Dist library and
+`worker` GC cases cover mixed-stage validation before deletion, canonical orphan
+names, winner and replay preservation, symlink refusal and repeated GC. The
+`lake` feature adds S3 `Plan` reason allowlist and redaction checks.
