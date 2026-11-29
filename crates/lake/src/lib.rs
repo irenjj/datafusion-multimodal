@@ -21,6 +21,7 @@ pub mod search;
 mod split;
 mod stores;
 mod validation;
+pub mod write;
 
 pub use lance_table::LanceReadOnlyTable;
 pub use media::LakeMediaResolver;

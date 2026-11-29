@@ -39,6 +39,7 @@ lance-file = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd541
 lance-index = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 lance-io = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 lance-linalg = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
+lance-table = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 lance-table-runtime = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 object_store = { workspace = true }
 paimon = { workspace = true }
@@ -53,7 +54,6 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 datafusion-optimizer = { workspace = true }
-lance-table = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 lance-testing = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false, features = [
     "datafusion",
 ] }
