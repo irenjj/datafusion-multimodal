@@ -16,7 +16,7 @@ mod wire;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::Schema;
-use datafusion_common::Result;
+use datafusion_common::{Result, not_impl_err};
 use futures::Stream;
 use lance_io::object_store::ObjectStoreParams;
 use lance_table_runtime::TableBuilder;
@@ -24,6 +24,10 @@ use url::Url;
 
 use crate::LakeObjectStores;
 
+pub use paimon::{
+    PaimonBackfillPlan, PaimonBackfillReceipt, PaimonBackfillUnit,
+    finalize_paimon_backfill, prepare_paimon_backfill, write_paimon_backfill_unit,
+};
 pub use plan::{BackfillPlan, BackfillReceipt, BackfillWorkUnit};
 pub use stage::bridge_backfill_stage;
 
@@ -37,7 +41,7 @@ pub use stage::bridge_backfill_stage;
 pub enum BackfillTarget<'a> {
     /// Lance dataset at an absolute filesystem path or credential-free URL.
     Lance(&'a str),
-    /// Catalog-resolved Paimon table.
+    /// Catalog-resolved Paimon table. Use [`prepare_paimon_backfill`] for this target.
     Paimon(&'a ::paimon::Table),
 }
 
@@ -99,7 +103,9 @@ pub async fn prepare_backfill<'a>(
         BackfillTarget::Lance(uri) => {
             lance::prepare(uri, new_columns, runtime.into()).await
         }
-        BackfillTarget::Paimon(table) => paimon::prepare(table, new_columns).await,
+        BackfillTarget::Paimon(_) => {
+            not_impl_err!("Use prepare_paimon_backfill for Paimon tables")
+        }
     }
 }
 

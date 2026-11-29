@@ -14,7 +14,9 @@ use bytes::Bytes;
 use datafusion_ai::MediaRefType;
 use datafusion_catalog::TableProvider;
 use datafusion_common::DataFusionError;
-use datafusion_lake::backfill::{BackfillTarget, prepare_backfill};
+use datafusion_lake::backfill::{
+    BackfillTarget, prepare_backfill, prepare_paimon_backfill,
+};
 use datafusion_lake::{LakeTableOptions, PaimonReadOnlyTable};
 use lance_io::object_store::ObjectStoreParams;
 use paimon::arrow::arrow_field_to_paimon_type;
@@ -56,13 +58,7 @@ async fn paimon_prepare_rejects_plain_and_primary_key_tables() {
         .unwrap();
         write(&table, &batch).await;
         let before = file_states(directory.path());
-        let error = prepare_backfill(
-            BackfillTarget::Paimon(&table),
-            &columns,
-            &ObjectStoreParams::default(),
-        )
-        .await
-        .unwrap_err();
+        let error = prepare_paimon_backfill(&table, &columns).await.unwrap_err();
         assert!(
             matches!(error, DataFusionError::Plan(ref message) if message.contains(expected)),
             "{error}"
@@ -72,7 +68,7 @@ async fn paimon_prepare_rejects_plain_and_primary_key_tables() {
 }
 
 #[tokio::test]
-async fn paimon_prepare_refuses_nonatomic_publication_before_any_writes() {
+async fn paimon_catalog_schema_discovery_keeps_the_snapshot_reader_pinned() {
     let directory = tempfile::tempdir().unwrap();
     let payload = directory.path().join("payload.bin");
     fs::write(&payload, b"012345").unwrap();
@@ -108,22 +104,24 @@ async fn paimon_prepare_refuses_nonatomic_publication_before_any_writes() {
     );
     let before = file_states(directory.path());
     let columns = feature_values(0..1, "winner").schema();
-    let result = prepare_backfill(
+    let error = prepare_backfill(
         BackfillTarget::Paimon(&table),
         &columns,
         &ObjectStoreParams::default(),
     )
-    .await;
+    .await
+    .unwrap_err();
     assert!(
         matches!(
-            result,
-            Err(DataFusionError::NotImplemented(ref message))
-                if message.contains(&format!("snapshot {baseline}"))
-                    && message.contains("atomic schema-and-snapshot")
-                    && message.contains("commit_if_latest_snapshot")
+            error,
+            DataFusionError::NotImplemented(ref message)
+                if message.contains("prepare_paimon_backfill")
         ),
-        "{result:?}"
+        "{error}"
     );
+    let (plan, units) = prepare_paimon_backfill(&table, &columns).await.unwrap();
+    assert_eq!(plan.snapshot_id(), baseline);
+    assert_eq!(units.len(), 2);
     assert_eq!(file_states(directory.path()), before);
     let current = catalog.get_table(&identifier).await.unwrap();
     assert_eq!(current.schema().id(), table.schema().id());
@@ -175,6 +173,15 @@ async fn paimon_prepare_refuses_nonatomic_publication_before_any_writes() {
             .unwrap(),
         Some(baseline)
     );
+    let reopened = PaimonReadOnlyTable::open_path(
+        catalog_view.location(),
+        None,
+        &LakeTableOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.snapshot_id(), view.snapshot_id());
+    assert_eq!(reopened.schema(), view.schema());
 }
 
 async fn catalog(path: &Path) -> FileSystemCatalog {
