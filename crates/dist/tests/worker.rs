@@ -30,6 +30,9 @@ mod serve;
 #[path = "worker/replay.rs"]
 mod replay;
 
+#[path = "worker/dag.rs"]
+mod dag;
+
 #[path = "worker/gc.rs"]
 mod gc;
 

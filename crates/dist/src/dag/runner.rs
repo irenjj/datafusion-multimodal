@@ -9,7 +9,6 @@ use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{Result, exec_datafusion_err, exec_err, plan_err};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{ExecutionPlanProperties, collect};
-use datafusion_proto::bytes::physical_plan_from_bytes_with_extension_codec;
 use object_store::ObjectStore;
 use object_store::path::Path;
 use tokio::task::JoinSet;
@@ -22,10 +21,11 @@ use crate::shuffle::{
 };
 use crate::sink::put_create;
 use crate::{
-    CommitOutcome, DistPhysicalCodec, LeaseConfig, LeaseToken, LeasedSplitQueue, Split,
-    SplitMetrics, SplitOutput, SplitState, SystemClock,
+    CommitOutcome, DistExtensionRegistry, LeaseConfig, LeaseToken, LeasedSplitQueue,
+    Split, SplitMetrics, SplitOutput, SplitState, SystemClock,
 };
 
+use super::executor::{decode_template, isolated_context, with_dag_codecs};
 use super::input::DagInputCodec;
 use super::{DagOptions, DagStage, ExecutionDag, StageId};
 
@@ -74,29 +74,8 @@ pub struct LocalDagRunner {
 impl LocalDagRunner {
     /// Set the worker environment and a new prefix for this DAG invocation.
     pub fn new(ctx: &TaskContext, store: Arc<dyn ObjectStore>, run_root: Path) -> Self {
-        // Independently leased partitions own their file groups. Join and
-        // Top-K bound accumulators cannot wait on sibling partitions of a
-        // freshly decoded plan, so disable their detached runtime filters.
-        let config = ctx
-            .session_config()
-            .clone()
-            .set_bool(
-                "datafusion.execution.enable_file_stream_work_stealing",
-                false,
-            )
-            .set_bool("datafusion.optimizer.enable_dynamic_filter_pushdown", false);
-        let ctx = Arc::new(TaskContext::new(
-            ctx.task_id(),
-            ctx.session_id(),
-            config,
-            ctx.scalar_functions().clone(),
-            ctx.higher_order_functions().clone(),
-            ctx.aggregate_functions().clone(),
-            ctx.window_functions().clone(),
-            ctx.runtime_env(),
-        ));
         Self {
-            ctx,
+            ctx: isolated_context(ctx),
             store,
             run_root,
             faults: DagFaults::default(),
@@ -140,11 +119,9 @@ impl LocalDagRunner {
                 })?;
                 bindings.insert(source, input.bind(reader, &self.ctx)?);
             }
-            let mut registry = dag.registry.clone();
+            let mut registry = with_dag_codecs(dag.registry.clone())?;
             registry.register(Arc::new(DagInputCodec(bindings)))?;
-            let reference = self
-                .run_stage(stage, dag.options, DistPhysicalCodec::new(registry))
-                .await?;
+            let reference = self.run_stage(stage, dag.options, registry).await?;
             let reader = ShuffleStageReader::load(
                 Arc::clone(&self.store),
                 reference.clone(),
@@ -173,7 +150,7 @@ impl LocalDagRunner {
         &self,
         stage: &DagStage,
         options: DagOptions,
-        codec: DistPhysicalCodec,
+        registry: DistExtensionRegistry,
     ) -> Result<ShuffleManifestRef> {
         let stage_root = self
             .run_root
@@ -222,7 +199,7 @@ impl LocalDagRunner {
             sink,
             queue,
             lease_config,
-            codec,
+            registry,
             ctx: Arc::clone(&self.ctx),
             faults: self.faults,
             retryable: stage.retryable,
@@ -273,7 +250,7 @@ struct StageWorker {
     sink: ConsolidatedShuffleSink,
     queue: LeasedSplitQueue,
     lease_config: LeaseConfig,
-    codec: DistPhysicalCodec,
+    registry: DistExtensionRegistry,
     ctx: Arc<TaskContext>,
     faults: DagFaults,
     retryable: bool,
@@ -351,11 +328,7 @@ impl StageWorker {
 
     async fn execute(&self, token: &LeaseToken) -> Result<ShuffleSplitCheckpoint> {
         let task = token.split_id as usize;
-        let plan = physical_plan_from_bytes_with_extension_codec(
-            &self.plan_bytes,
-            &self.ctx,
-            &self.codec,
-        )?;
+        let plan = decode_template(&self.plan_bytes, &self.ctx, self.registry.clone())?;
         if plan.schema() != self.schema
             || plan.output_partitioning().partition_count() != self.tasks
         {

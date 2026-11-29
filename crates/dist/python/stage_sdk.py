@@ -6,7 +6,7 @@
 
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -22,6 +22,22 @@ _MANIFEST = "STAGE_MANIFEST.json"
 _SCHEMA = "df-stage-manifest-v1"
 _FINGERPRINT = re.compile(r"[a-f0-9]{64}")
 _U64_MAX = (1 << 64) - 1
+
+
+@dataclass(frozen=True)
+class DagStageSummary:
+    """Published paths for one stage of a DAG, in its output store."""
+
+    stage_id: int
+    task_count: int
+    retryable: bool
+    plan_fingerprint: str
+    output_root: str
+    shuffle_manifest_uri: str | None
+    parquet_manifest_uri: str | None
+    output_rows: int | None
+    dlq_rows: int | None
+    llm_requests: int | None
 
 
 @dataclass(frozen=True)
@@ -42,6 +58,8 @@ class StageResult:
     rate_limit_stats: Mapping[str, int] = field(
         default_factory=lambda: MappingProxyType({}), compare=False,
     )
+
+    stages: tuple[DagStageSummary, ...] = field(default=(), compare=False)
 
     @classmethod
     def from_manifest(cls, path_or_uri):
@@ -224,6 +242,73 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
         manifest = _decode_manifest(result.stdout)
     stage_root = root.joinpath("stages", _plan_fingerprint(manifest))
     return StageResult._from_document(manifest, stage_root)
+
+
+def run_dag(*, sql, output_root, tables=None, stage_tables=None, paimon_tables=None,
+            lance_tables=None, stage_dlq_tables=None, row_key=None, execution_mode="actor",
+            pool_size=None, concurrency=4, max_global_inflight=None, max_rpm=None, max_tpm=None,
+            adaptive_concurrency=False, adaptive_cooldown=None, adaptive_increase_every=None,
+            splits_per_minute=None, timeout=60.0, max_attempts=3, worker_pool=None,
+            cleanup_intermediate_shuffle=False, secrets=None, secrets_file=None,
+            worker="dist-worker", ray_address=None) -> StageResult:
+    """Execute a physical DAG and return its final Parquet result and stage publications.
+
+    Use a fresh output root. Local mode runs independent child processes. Actor
+    mode reuses a single Ray worker pool and task mode uses one Ray task per
+    attempt. Actor capacity can be set with either pool_size or worker_pool.
+    Inputs and output must be reachable by every worker. For AI error envelopes,
+    row_key identifies a non-null field present at the inference boundary.
+    """
+    if __package__:
+        from . import dag_driver, ray_driver
+    else:
+        import dag_driver
+        import ray_driver
+
+    if worker_pool is not None:
+        if pool_size is not None:
+            raise ValueError("pool_size and worker_pool are mutually exclusive")
+        pool_size = worker_pool
+    ray_driver._validate_ray_address(ray_address)
+    ray_driver._validate_dispatch(timeout, concurrency, max_attempts)
+    dag_driver.validate_dag_dispatch(
+        execution_mode, pool_size, ray_address, max_attempts, cleanup_intermediate_shuffle,
+    )
+    _, rate_flags = _rate_limit_args(
+        ray_driver, max_global_inflight, splits_per_minute, max_rpm, max_tpm,
+        adaptive_concurrency, adaptive_cooldown, adaptive_increase_every,
+    )
+    bindings = list(ray_driver._table_bindings(
+        tables, stage_tables, stage_dlq_tables, lance_tables, paimon_tables,
+    ))
+    payload = _worker_payload(ray_driver, secrets, secrets_file)
+    root = _location(output_root)
+    if isinstance(root, Path):
+        root = root.resolve()
+    command = [
+        sys.executable, "-B", str(Path(ray_driver.__file__).resolve()), "--dag",
+        f"--worker={os.fspath(worker)}", f"--sql={sql}", f"--output-root={_uri(root)}",
+        f"--execution-mode={execution_mode}", f"--concurrency={concurrency}",
+        f"--timeout={timeout}", f"--max-attempts={max_attempts}", "--secrets-stdin",
+    ]
+    command.extend(f"{flag}={binding}" for flag, binding in bindings)
+    command.extend(f"{flag}={value}" for flag, value in (
+        ("--ray-address", ray_address), ("--pool-size", pool_size), ("--row-key", row_key),
+    ) if value is not None)
+    command.extend(rate_flags)
+    if cleanup_intermediate_shuffle:
+        command.append("--cleanup-intermediate-shuffle")
+    result = subprocess.run(
+        command, input=json.dumps(payload), capture_output=True, text=True, errors="replace",
+        check=False,
+    )
+    if result.returncode:
+        detail = ray_driver._redact(result.stderr, {**ray_driver._inherited_payload(), **payload})
+        raise RuntimeError(f"DAG driver exited {result.returncode}: {detail.strip()}")
+    document = _decode_manifest(result.stdout)
+    stages = tuple(DagStageSummary(**stage) for stage in document["stages"])
+    final = StageResult._from_document(document["manifest"], _location(stages[-1].output_root))
+    return replace(final, stages=stages)
 
 
 def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_table=None,

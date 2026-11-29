@@ -35,15 +35,14 @@ use datafusion::physical_plan::{
     repartition::RepartitionExec,
     sorts::{sort::SortExec, sort_preserving_merge::SortPreservingMergeExec},
 };
-use datafusion_proto::physical_plan::{
-    DefaultPhysicalProtoConverter, PhysicalProtoConverterExtension,
-};
+use datafusion_proto::physical_plan::PhysicalProtoConverterExtension;
 
-use crate::fingerprint::{encode_plan, plan_fingerprint};
+use crate::fingerprint::plan_fingerprint;
 use crate::shuffle::{ShufflePartitioning, leaf_properties};
 use crate::{DistCodecs, DistExtensionRegistry, DistPhysicalCodec};
 
 use super::input::{DagInput, DagInputCodec, InputMode};
+use super::proto::{DagProtoConverter, encode_stage_plan};
 use super::{DagOptions, DagStage, ExecutionDag, StageId};
 
 /// Cut an optimized, bounded physical plan into shuffle stages.
@@ -60,14 +59,7 @@ pub fn plan_dag(
     codecs: &DistCodecs,
     options: DagOptions,
 ) -> Result<ExecutionDag> {
-    if options.workers == 0
-        || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&options.read_concurrency)
-        || !(1..=u32::from(u16::MAX) + 1).contains(&options.max_attempts)
-    {
-        return plan_err!(
-            "DAG requires positive workers, bounded read concurrency and at most 65536 attempts"
-        );
-    }
+    validate_limits(options)?;
     let mut registry = codecs.physical.clone();
     registry.register(Arc::new(DagInputCodec::default()))?;
     let dynamic_filter_ids = collect_runtime_filters(plan)?;
@@ -85,6 +77,21 @@ pub fn plan_dag(
         registry: codecs.physical.clone(),
         options,
     })
+}
+
+pub(super) fn validate_limits(options: DagOptions) -> Result<()> {
+    if options.workers == 0
+        || !(1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&options.read_concurrency)
+        || !(1..=u32::from(u16::MAX) + 1).contains(&options.max_attempts)
+    {
+        return plan_err!(
+            "DAG requires positive workers, bounded read concurrency and at most 65536 attempts"
+        );
+    }
+    if !(1..=5 * 1024 * 1024 * 1024).contains(&options.write.max_put_bytes) {
+        return plan_err!("DAG maximum PUT bytes must be in 1..=5368709120");
+    }
+    Ok(())
 }
 
 struct Planner<'a> {
@@ -390,7 +397,7 @@ impl Planner<'_> {
             }
             Ok(TreeNodeRecursion::Continue)
         })?;
-        let proto = DefaultPhysicalProtoConverter {}
+        let proto = DagProtoConverter
             .execution_plan_to_proto(root, &self.wire_codec)
             .map_err(|error| {
                 not_impl_datafusion_err!(
@@ -398,7 +405,7 @@ impl Planner<'_> {
                     root.name()
                 )
             })?;
-        let plan_bytes = encode_plan(proto);
+        let plan_bytes = encode_stage_plan(proto);
         let fingerprint = plan_fingerprint(&plan_bytes, &schema)?;
 
         self.stages.push(DagStage {
@@ -423,7 +430,17 @@ impl Planner<'_> {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let Some((scan, parquet)) = source.downcast_to_file_source::<ParquetSource>()
         else {
-            return not_impl_err!("DAG DataSourceExec requires a Parquet file scan");
+            #[cfg(feature = "lake")]
+            if self
+                .registry
+                .policy_for(plan.as_ref())?
+                .is_some_and(|policy| policy.map_only && policy.speculation_allowed)
+            {
+                return Ok(Arc::clone(plan));
+            }
+            return not_impl_err!(
+                "DAG DataSourceExec requires a Parquet or supported Lake file scan"
+            );
         };
         if scan.expr_adapter_factory.is_some()
             || parquet.uses_encryption()

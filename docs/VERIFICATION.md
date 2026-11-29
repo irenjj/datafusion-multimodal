@@ -214,6 +214,74 @@ print(result.output_rows, result.dlq_uris())
 
 Pass `execution_mode`, `pool_size`, `max_global_inflight`, and `splits_per_minute` to control dispatch through the SDK. Set `max_rpm`, `max_tpm`, `adaptive_concurrency`, `adaptive_cooldown`, and `adaptive_increase_every` to configure the feedback-based limits. The driver defaults to actor mode, and `pool_size` applies to actors. Pass table bindings through `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, or `paimon_tables`. Each accepts a name-to-path mapping or an iterable of `name=path` strings. Table names must be unique across the bindings. Pass a worker environment dictionary in `secrets` for stdin transport or a regular mode-0600 file in `secrets_file`.
 
+### Portable DAG worker and Ray
+
+Use one fresh output root per invocation and make the input and output stores
+available to every worker. Paimon table bindings require a shared local path or
+file URI. The coordinator and worker processes reconstruct S3 and Lake runtime
+bindings from their environment. Job files carry store origins and pinned scan
+assignments.
+
+```bash
+dist-worker plan-dag --table 'items=/shared/items' \
+  --sql 'SELECT kind, COUNT(*) AS n FROM items GROUP BY kind ORDER BY kind' \
+  --output-root /shared/new-run --out dag.json --workers 4
+dist-worker start-dag --job dag.json
+dist-worker run-dag-task --job dag.json --stage-id 0 --task-id 0 --attempt-id 0 > receipt.json
+dist-worker commit-dag-task --job dag.json --receipt receipt.json
+```
+
+The `df-dag-job-v1` envelope contains a topological inventory and the final
+output root. A stage has its own physical plan protobuf, Arrow schema protobuf,
+fingerprint, task count, retry policy, and write distribution and ordering.
+Input leaves identify their producer stage. A shuffle input maps physical
+partition `p` to bucket `p` or to the committed producer task `p`. A broadcast
+input reads the complete build stage. The coordinator commits only eligible
+attempts and calls `finalize-dag --stage-id N` after every task in stage `N`
+commits. Downstream bindings require those stage publications. The equivalent
+serve commands are `load_dag`, `start_dag`, `run_dag_task`, `commit_dag_task`,
+`finalize_dag`, and `cleanup_dag` under `df-worker-serve-v1`.
+
+An effectful stage claims each task once with an immutable marker before
+execution. It publishes a Parquet manifest and DLQ alongside the original
+Arrow exchange. Downstream operators use the immutable Arrow batches, including
+any error envelope fields referenced in SQL. Set `row_key` to the name of a
+unique field in that stage's schema with a non-null value on every row when
+using error envelopes. A lost effectful attempt fails the DAG. A downstream
+attempt can retry against the same committed input. The final stage publishes
+through the standard Parquet sink and is readable with `query-stage` or
+`StageResult.load(output_root)`.
+
+```python
+from stage_sdk import run_dag
+
+result = run_dag(
+    sql="SELECT kind, COUNT(*) AS n FROM items GROUP BY kind ORDER BY kind",
+    tables={"items": "/shared/items"},
+    output_root="/shared/new-ray-run",
+    execution_mode="actor",
+    pool_size=4,
+    concurrency=4,
+)
+```
+
+Actor mode shares the worker pool across stages. Task mode starts a separate
+worker process per Ray task. Local mode runs worker processes without Ray.
+Split and inference admission and AIMD share one coordinator across stages.
+Use either `pool_size` or its alias `worker_pool` in actor mode. `result.stages`
+lists the stage IDs, plan fingerprints, manifest paths and available counts.
+Opt in to `cleanup_intermediate_shuffle` to retire pure shuffle data after the
+final publication. Checkpointed inference stages and their DLQ remain readable.
+The retirement inventory remains available for retrying interrupted deletions.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --all-features \
+  --test shuffle_dag --test worker -E 'test(dag::)'
+python3.10 -B -m unittest discover -s crates/dist/python -v
+DIST_WORKER_DAG_E2E=/absolute/path/dist-worker \
+  python3.10 -B -m unittest discover -s crates/dist/python -p test_dag.py -v
+```
+
 ### Lake stage bindings
 
 Build `dist-worker` with `--features lake` to plan Lance and Paimon scans. Add `s3` for `s3://bucket/dataset.lance` and `ai-http` for HTTP inference. Use repeatable `--lance-table name=PATH_OR_URI` or `--paimon-table name=PATH_OR_URI` with `plan` or `run-local`. The Ray driver accepts both flags. For a daemon, send `plan` with an `options` object containing `sql`, optional `output_root` and `sink.row_key`, and any binding arrays `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, `paimon_tables`. Pass the returned stage job to `load_job` or write it as the stateless worker's job file.

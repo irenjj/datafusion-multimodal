@@ -29,8 +29,8 @@ pub use codec::{
     NamedPhysicalExtensionCodec,
 };
 pub use dag::{
-    DagFaults, DagOptions, DagRunResult, DagStage, ExecutionDag, LocalDagRunner, StageId,
-    plan_dag,
+    DagExecutor, DagFaults, DagOptions, DagPlan, DagRunResult, DagStage, DagStageResult,
+    DagTask, DagTaskReceipt, ExecutionDag, LocalDagRunner, StageId, plan_dag,
 };
 pub use gc::{GcReport, gc_stage};
 #[cfg(feature = "lake")]

@@ -43,13 +43,14 @@ class _CommandError(RuntimeError):
 class ServeProcess:
     """One job per daemon, with one request outstanding at a time."""
 
-    def __init__(self, executable, job_id, job, payload, redact, *, backfill=False):
+    def __init__(self, executable, job_id, job, payload, redact, *, backfill=False, dag=False):
         self._executable = os.fspath(executable)
         self._job_id = job_id
         self._job = job
         self._payload = payload
         self._redact = redact
-        self._load_command = "load_lance_backfill_job" if backfill else "load_job"
+        self._load_command = ("load_dag" if dag else
+                              "load_lance_backfill_job" if backfill else "load_job")
         self._process = None
 
     async def _start(self):
@@ -140,19 +141,27 @@ class ServeProcess:
 class ServeCoordinator:
     """Use one local daemon for all commits and finalization after CLI planning."""
 
-    def __init__(self, worker, job_id):
+    def __init__(self, worker, job_id, *, dag=False):
         self._worker = worker
         self._job_id = job_id
+        self._dag = dag
         self._session = None
         self._loop = asyncio.new_event_loop()
 
-    def plan(self):
-        job = self._worker.plan()
+    def _load(self, job):
         self._session = ServeProcess(
             self._worker.local_executable, self._job_id, job, self._worker.payload,
-            self._worker.redact,
+            self._worker.redact, dag=self._dag,
         )
+
+    def plan(self):
+        job = self._worker.plan()
+        self._load(job)
         return job
+
+    def start_dag(self, job):
+        self._load(job)
+        self._request("start_dag")
 
     def _request(self, command, **fields):
         task = self._loop.create_task(self._session.request(command, **fields))
@@ -165,10 +174,16 @@ class ServeCoordinator:
             raise
 
     def commit(self, receipt):
-        self._request("commit_split", receipt=receipt)
+        self._request("commit_dag_task" if self._dag else "commit_split", receipt=receipt)
 
     def finalize(self):
         return self._request("finalize_stage")
+
+    def finalize_dag(self, stage_id):
+        return self._request("finalize_dag", stage_id=stage_id)
+
+    def cleanup_dag(self):
+        self._request("cleanup_dag")
 
     def close(self):
         try:
@@ -181,10 +196,12 @@ class ServeCoordinator:
 class DistWorkerActor:
     """Own a worker executable and restart its daemon after a revoked lease."""
 
-    def __init__(self, executable, job_id, job, payload, timeout, resolve, redact, *, backfill=False):
+    def __init__(self, executable, job_id, job, payload, timeout, resolve, redact, *,
+                 backfill=False, dag=False):
         self._directory = tempfile.TemporaryDirectory(prefix="dist-worker-")
         executable = resolve(executable, self._directory.name, payload)
-        self._session = ServeProcess(executable, job_id, job, payload, redact, backfill=backfill)
+        self._session = ServeProcess(executable, job_id, job, payload, redact,
+                                     backfill=backfill, dag=dag)
         self._command, self._split_field = (
             ("write_lance_backfill_unit", "fragment_id") if backfill else ("run_split", "split_id")
         )
@@ -192,15 +209,19 @@ class DistWorkerActor:
         self._revoked = -1
         self._current = None
 
-    async def run_split(self, ticket, split_id, attempt_id):
+    async def run_split(self, ticket, split_id, attempt_id, stage_id=None):
         if ticket <= self._revoked:
             raise RuntimeError("Split lease revoked")
         if self._current is not None:
             raise RuntimeError("Worker already executing a split")
-        task = asyncio.create_task(self._session.request(
-            self._command, attempt_id=attempt_id, timeout=self._timeout,
-            **{self._split_field: split_id},
-        ))
+        if stage_id is None:
+            request = self._session.request(self._command, attempt_id=attempt_id,
+                                            timeout=self._timeout, **{self._split_field: split_id})
+        else:
+            request = self._session.request("run_dag_task", timeout=self._timeout, task={
+                "stage_id": stage_id, "task_id": split_id, "attempt_id": attempt_id,
+            })
+        task = asyncio.create_task(request)
         self._current = (ticket, task)
         try:
             return await task
@@ -241,7 +262,7 @@ class RayActorExecutor:
         self._idle = deque()
         self._active = {}
 
-    def submit(self, split_id, attempt_id):
+    def submit(self, split_id, attempt_id, *, stage_id=None):
         if self._idle:
             actor = self._idle.popleft()
         else:
@@ -252,7 +273,8 @@ class RayActorExecutor:
             )
             self._actors.add(actor)
         ticket = next(self._tickets)
-        handle = actor.run_split.remote(ticket, split_id, attempt_id)
+        args = (ticket, split_id, attempt_id) if stage_id is None else (ticket, split_id, attempt_id, stage_id)
+        handle = actor.run_split.remote(*args)
         self._active[handle] = (actor, ticket)
         return handle
 

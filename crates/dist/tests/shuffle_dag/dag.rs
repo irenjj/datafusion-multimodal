@@ -321,3 +321,103 @@ async fn build_preserving_collect_left_finalizes_matches_across_all_probes() -> 
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn transported_join_binds_each_dependency_to_the_same_probe_bucket() -> Result<()> {
+    use datafusion::execution::object_store::ObjectStoreUrl;
+    use datafusion_dist::{
+        DagExecutor, DagPlan, DagTask, SinkOptions, StageOutputReader,
+    };
+
+    let dir = tempdir()?;
+    for mode in [PartitionMode::CollectLeft, PartitionMode::Partitioned] {
+        let mut conf = config(8);
+        let threshold = if mode == PartitionMode::Partitioned {
+            0
+        } else {
+            usize::MAX
+        };
+        conf.options_mut()
+            .optimizer
+            .hash_join_single_partition_threshold = threshold;
+        conf.options_mut()
+            .optimizer
+            .hash_join_single_partition_threshold_rows = threshold;
+        let ctx = SessionContext::new_with_config(conf);
+        fixture(&ctx, dir.path()).await?;
+        let sql = "SELECT l.id AS probe, r.id AS matched, l.score + r.score AS score
+                   FROM clips l INNER JOIN seen r ON l.clip_id = r.clip_id";
+        let frame = ctx.sql(sql).await?;
+        let plan = frame.clone().create_physical_plan().await?;
+        assert_eq!(join_mode(plan.as_ref()), Some(mode));
+        let topology = plan_dag(&plan, &DistCodecs::default(), DagOptions::default())?;
+        let wire = DagPlan::try_new(&topology, SinkOptions::default())?;
+        let bytes = serde_json::to_vec(&wire).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(wire.root_stage(), topology.stages().len() - 1);
+        let stages = json["stages"].as_array().unwrap();
+        if mode == PartitionMode::Partitioned {
+            let (stage, inputs) = stages
+                .iter()
+                .find_map(|stage| {
+                    let inputs = stage["inputs"].as_array().unwrap();
+                    (inputs.len() == 2).then_some((stage, inputs))
+                })
+                .expect("two-input reduce stage");
+            assert_eq!(stage["task_count"], 8);
+            assert_ne!(inputs[0]["source_stage"], inputs[1]["source_stage"]);
+            assert!(
+                inputs
+                    .iter()
+                    .all(|input| input["partition_mapping"] == "same_bucket")
+            );
+        } else {
+            assert!(
+                stages
+                    .iter()
+                    .flat_map(|stage| stage["inputs"].as_array().unwrap())
+                    .any(|input| input["mode"] == "broadcast")
+            );
+        }
+        let root = Path::from("transported");
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let make_worker = || {
+            DagExecutor::try_new(
+                serde_json::from_slice(&bytes).unwrap(),
+                &ctx.task_ctx(),
+                store.clone(),
+                root.clone(),
+                &DistCodecs::default(),
+            )
+        };
+        let coordinator = make_worker()?;
+        coordinator.start().await?;
+        for stage in topology.stages() {
+            for task_id in 0..stage.task_count() {
+                let task = DagTask {
+                    stage_id: stage.id().0,
+                    task_id,
+                    attempt_id: 0,
+                };
+                let receipt = make_worker()?.run_task(task, &mut None).await?;
+                coordinator.commit(receipt).await?;
+            }
+            coordinator.finalize(stage.id().0).await?;
+        }
+        let origin = ObjectStoreUrl::parse("memory://dag-tests")?;
+        ctx.register_object_store(origin.as_ref(), store);
+        let reader = StageOutputReader::open(&ctx, origin, &root).await?;
+        ctx.register_table("output", reader.data_table())?;
+        let mut actual = rows(&ctx.sql("SELECT * FROM output").await?.collect().await?)?;
+        let mut expected = rows(&frame.collect().await?)?;
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert!(!expected.is_empty());
+        assert_eq!(actual, expected, "{mode:?}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ai")]
+#[path = "dag_worker_ai.rs"]
+mod worker_ai;
