@@ -55,11 +55,25 @@ The `df.lake.backfill` contract has three stages. `prepare_backfill` pins the La
 
 Plans, work units and receipts use typed JSON v1 envelopes with a 16 MiB limit. The backfill plan payload is v2 and pins each fragment's physical row count, deletion-file revision and deleted offset ranges. Prepare a fresh plan for any v1 payload. Work units and receipts carry the plan fingerprint. `bridge_backfill_stage` matches each stage split ID and winning Parquet file to a whole fragment of the pinned snapshot. The Parquet rows must preserve visible fragment order. The bridge fills deleted physical offsets with NULL for nullable fields and type defaults for non-nullable fields. The original deletion vectors keep those offsets invisible after the commit.
 
-With the pinned Paimon dependency, `prepare_backfill` fails closed with `NotImplemented` because the column-only write and conditional commit APIs are private and the schema and snapshot require atomic publication.
+Lance backfill rejects partial fragment splits, missing or duplicate winners, stale snapshots, and deletion metadata that differs from the pin. Stage batches must match the planned schema and visible row count. The planner accepts `List`, `LargeList`, and positive-width `FixedSizeBinary` with supported child types. It rejects Arrow extension fields at every nesting level, including blob fields and `df.ai_error`.
+
+For a deleted offset with a nullable composite field, the parent slot is NULL and its masked children are recursively filled with non-null type defaults. NULL variable-length lists have empty child ranges. Before writing, `normalize_composite_nulls` applies the same rules to masked child buffers under NULL composites in surviving rows. The parent validity, visible values, physical row addresses and original deletion vectors are preserved. The replay checks that the original data, blob and deletion files are byte-for-byte unchanged.
+
+### Paimon Data Evolution backfill
+
+`BackfillTarget::Paimon` through `prepare_backfill` returns `NotImplemented` with a migration message. Use the three Paimon-specific functions re-exported from `datafusion_lake::backfill`. They use the pinned Paimon `internal-api` for native, filesystem-managed main-branch tables with Data Evolution and row tracking enabled, an existing snapshot and no primary key. Shared storage must provide consistent reads and listings and atomic create-if-absent for metadata files.
+
+1. `prepare_paimon_backfill` pins the current snapshot and its schema, allocates field IDs for new nullable columns in memory and emits one `PaimonBackfillUnit` per physical row-ID group. Planning leaves table files and metadata unchanged.
+2. `write_paimon_backfill_unit` uses the worker's table FileIO to stage only the new columns and returns a `PaimonBackfillReceipt` for the attempt. Supply batches in increasing physical row-ID order using the plan's input schema, including NULL placeholders for deleted rows. Staging publishes no table metadata. `PaimonBackfillPlan`, `PaimonBackfillUnit` and `PaimonBackfillReceipt` serialize with Serde for trusted processes running the same bridge version.
+3. `finalize_paimon_backfill` requires one matching receipt per planned unit. It publishes a schema and a successor snapshot referencing only the selected candidates alongside the original files. Existing row IDs and data and blob files are preserved. Missing or duplicate winners and a stale baseline detected before publication leave the table unchanged.
+
+The schema becomes visible to the catalog before the snapshot compare-and-swap (CAS). A failed CAS can leave the schema visible without the new snapshot. Readers using the latest catalog schema can see the new fields with NULL values. Pinned readers use the schema referenced by their snapshot. Exclude concurrent table mutations, including DDL, compaction and cleanup, during publication and recovery.
+
+Retain the baseline, plan and selected files and replay with the same receipt set. Replay can complete a schema-only publication while the baseline is still current, or return the same snapshot ID while the published snapshot is retained. If another snapshot occupies the successor ID, the operation rejects publication and an installed schema requires operator reconciliation. Keep candidate files while the outcome is uncertain and leave failed and losing candidates to reference-aware orphan cleanup after recovery.
 
 ## Lake retrieval contract
 
-The Lake Lance index builders pin the latest V2 snapshot at open. `build_lance_vector_index` trains IVF-Flat on fixed-size Float32 lists with L2, cosine or dot distance. `build_lance_fts_index` trains BM25 on Utf8 or LargeUtf8. The fragment reader applies deletion vectors and preserves the physical addresses of visible rows. Stable-row-ID tables use their stored row IDs as index keys. Both builders skip NULL values, and IVF-Flat also skips vectors with NULL elements. The published coverage includes every fragment in the pinned manifest, including fragments with no indexable values.
+The Lake Lance index builders pin the latest V2 snapshot at open. `build_lance_vector_index` trains IVF-Flat on fixed-size Float32 lists with L2, cosine or dot distance. Import `datafusion_lake::index_build::DistanceType` to configure `LanceVectorIndexOptions` without a direct `lance-linalg` dependency. `build_lance_fts_index` trains BM25 on Utf8 or LargeUtf8. The fragment reader applies deletion vectors and preserves the physical addresses of visible rows. Stable-row-ID tables use their stored row IDs as index keys. Both builders skip NULL values, and IVF-Flat also skips vectors with NULL elements. The published coverage includes every fragment in the pinned manifest, including fragments with no indexable values.
 
 Each build reserves a new UUID directory with a create-only write. It checks the pinned manifest identity and publishes through one conditional Lance `CreateIndex` transaction. The successful commit advances the version by one. A stale baseline or a competing commit rejects publication and leaves the attempt's index files as orphans invisible to readers. S3 stores must support atomic `PutMode::Create`.
 
@@ -491,3 +505,37 @@ jq -r '.artifacts[] | "\(.sha256)  \(.path)"' "ai-contract-$revision.json" | sha
 ```
 
 A failed command leaves its log and returns its exit code. A moved revision or an unexpected dirty tree prevents publication of a manifest. `--allow-dirty` marks local diagnostic evidence `source_dirty: true` if edits are present.
+
+## Shuffle and local DAG
+
+Run the generated-fixture suite with each feature combination.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --test shuffle_dag
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai --test shuffle_dag
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --all-features --test shuffle_dag
+```
+
+Each map attempt writes one create-only `attempts/split-<16hex>-attempt-<4hex>/shuffle.arrow`
+object. Its nonempty buckets contain independent Arrow IPC streams in bucket order.
+The sink spills encoded bucket bytes to local disk above the configured buffer budget.
+The separate single-PUT limit caps the assembled payload. The writer defaults to
+uncompressed IPC and checks the linked Arrow writer when LZ4 or Zstandard is selected.
+
+A coordinator verifies each accepted object's byte length and SHA-256 and publishes
+`SHUFFLE_MANIFEST.json` after all winners arrive. A worker verifies the manifest digest
+before decoding a read operator. Reduce streams verify the requested range checksum
+and row count. Empty ranges make zero requests. Ordered merges poll one stream per
+winner. The concurrency bound applies to range requests, and ordered merge cursors
+may retain fetched ranges while other streams advance.
+
+The local runner leases one output partition per task. Hash join reducers bind both
+matching buckets. Collect-left joins read a shared build materialization. When a join
+emits deferred build rows, a probe gather allows one task to finalize the visited
+build rows. The runner disables scan work stealing and detaches optimizer-pushed
+runtime filters whose producer state would otherwise span independently decoded tasks.
+
+A registered non-speculatable map operator gets its own stage with one attempt per
+task. Downstream retries use only committed manifests. Supply a fresh object-store
+prefix for each invocation. A create-only `DAG_RUN_STARTED` marker prevents a second
+invocation from re-executing a partially completed run under that prefix.

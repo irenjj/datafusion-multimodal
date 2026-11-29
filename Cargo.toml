@@ -52,9 +52,10 @@ jpeg-encoder = { version = "0.7.1", default-features = false }
 lance = { git = "https://github.com/irenjj/lance.git", rev = "d7774c85fd5416ea5e10f1b5fe861bda7a603672", default-features = false }
 log = "^0.4"
 object_store = { version = "0.14.2", default-features = false }
-paimon = { git = "https://github.com/irenjj/paimon-rust.git", rev = "b2a0bdae93db74a98a5afe11e614fb491f7a8857", default-features = false, features = [
+paimon = { git = "https://github.com/irenjj/paimon-rust.git", rev = "20bd362803c32b7a0ee067de6f01b47a2491138f", default-features = false, features = [
     "storage-memory",
     "storage-fs",
+    "internal-api",
 ] }
 parking_lot = "0.13"
 parquet = { version = "60.2.0", default-features = false, features = [

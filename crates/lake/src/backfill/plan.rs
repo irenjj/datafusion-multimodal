@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::OnceLock;
 
-use arrow::datatypes::{DataType, Fields, Schema};
+use arrow::datatypes::{DataType, Field, Fields, Schema};
 use datafusion_common::{Result, not_impl_err, plan_datafusion_err, plan_err};
 use lance::table::format::DataFile;
 use serde::{Deserialize, Serialize};
@@ -358,43 +358,54 @@ fn validate_fields(fields: &Fields) -> Result<()> {
         if field.name().trim().is_empty() || !names.insert(field.name()) {
             return plan_err!("Invalid or duplicate backfill field {:?}", field.name());
         }
-        if field.extension_type_name() == Some("df.ai_error")
-            || matches!(
-                field.data_type(),
-                DataType::FixedSizeList(item, _) if item.extension_type_name() == Some("df.ai_error")
-            )
-        {
-            return plan_err!(
-                "Unpack df.ai_error before backfilling field {:?}",
-                field.name()
-            );
-        }
-        match field.data_type() {
-            DataType::Struct(fields) => validate_fields(fields)?,
-            DataType::FixedSizeList(item, dim)
-                if *dim > 0
-                    && item.data_type() == &DataType::Float32
-                    && item.extension_type_name().is_none()
-                    && item.extension_type_metadata().is_none() => {}
-            DataType::Boolean
-            | DataType::Int8
-            | DataType::Int16
-            | DataType::Int32
-            | DataType::Int64
-            | DataType::UInt8
-            | DataType::UInt16
-            | DataType::UInt32
-            | DataType::UInt64
-            | DataType::Float32
-            | DataType::Float64
-            | DataType::Utf8
-            | DataType::LargeUtf8
-            | DataType::Binary
-            | DataType::LargeBinary => {}
-            data_type => {
-                return not_impl_err!("Unsupported backfill Arrow type {data_type}");
-            }
-        }
+        validate_field(field)?;
     }
     Ok(())
+}
+
+fn validate_field(field: &Field) -> Result<()> {
+    if field.extension_type_name() == Some("df.ai_error") {
+        return plan_err!(
+            "Unpack df.ai_error before backfilling field {:?}",
+            field.name()
+        );
+    }
+    if field.extension_type_name().is_some() || field.extension_type_metadata().is_some()
+    {
+        return not_impl_err!(
+            "Unsupported backfill extension on field {:?}",
+            field.name()
+        );
+    }
+    match field.data_type() {
+        DataType::Struct(fields) => validate_fields(fields),
+        DataType::List(item) | DataType::LargeList(item) => validate_field(item),
+        DataType::FixedSizeList(item, dim) => {
+            validate_field(item)?;
+            if *dim <= 0 || item.data_type() != &DataType::Float32 {
+                return not_impl_err!(
+                    "Unsupported backfill Arrow type {}",
+                    field.data_type()
+                );
+            }
+            Ok(())
+        }
+        DataType::FixedSizeBinary(size) if *size > 0 => Ok(()),
+        DataType::Boolean
+        | DataType::Int8
+        | DataType::Int16
+        | DataType::Int32
+        | DataType::Int64
+        | DataType::UInt8
+        | DataType::UInt16
+        | DataType::UInt32
+        | DataType::UInt64
+        | DataType::Float32
+        | DataType::Float64
+        | DataType::Utf8
+        | DataType::LargeUtf8
+        | DataType::Binary
+        | DataType::LargeBinary => Ok(()),
+        data_type => not_impl_err!("Unsupported backfill Arrow type {data_type}"),
+    }
 }
