@@ -8,6 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
+use super::options::{CandidateType, ParsedOptions};
 use super::{LlmOptions, LlmProviderRegistry, OnError, TaskKind};
 use crate::MediaRefType;
 use arrow::datatypes::{DataType, Field, FieldRef};
@@ -21,8 +22,8 @@ use datafusion_expr::expr_rewriter::NamePreserver;
 use datafusion_expr::planner::{ExprPlanner, PlannerResult, RawScalarExpr};
 use datafusion_expr::simplify::SimplifyContext;
 use datafusion_expr::{
-    ColumnarValue, Expr, Extension, LogicalPlan, Projection, ReturnFieldArgs,
-    ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
+    ColumnarValue, Expr, ExprSchemable, Extension, LogicalPlan, Projection,
+    ReturnFieldArgs, ScalarFunctionArgs, ScalarUDFImpl, Signature, TypeSignature,
     UserDefinedLogicalNodeCore, Volatility,
 };
 use datafusion_optimizer::simplify_expressions::ExprSimplifier;
@@ -36,16 +37,28 @@ pub(super) struct LlmMarkerUdf {
 
 impl LlmMarkerUdf {
     pub(super) fn new(kind: TaskKind) -> Self {
-        let signature = if kind == TaskKind::Vision {
-            Signature::user_defined(Volatility::Volatile)
-        } else {
-            let signatures = [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View]
-                .into_iter()
-                .map(|prompt| {
-                    TypeSignature::Exact(vec![prompt, DataType::Utf8, DataType::Utf8])
-                })
-                .collect();
-            Signature::one_of(signatures, Volatility::Volatile)
+        let signature = match kind {
+            TaskKind::Vision => Signature::user_defined(Volatility::Volatile),
+            TaskKind::Rerank => {
+                Signature::one_of(vec![TypeSignature::UserDefined], Volatility::Volatile)
+            }
+            TaskKind::Chat | TaskKind::Embed => {
+                let mut signatures: Vec<_> =
+                    [DataType::Utf8, DataType::LargeUtf8, DataType::Utf8View]
+                        .into_iter()
+                        .map(|prompt| {
+                            TypeSignature::Exact(vec![
+                                prompt,
+                                DataType::Utf8,
+                                DataType::Utf8,
+                            ])
+                        })
+                        .collect();
+                if kind == TaskKind::Embed {
+                    signatures.push(TypeSignature::UserDefined);
+                }
+                Signature::one_of(signatures, Volatility::Volatile)
+            }
         };
         Self { kind, signature }
     }
@@ -61,50 +74,76 @@ impl ScalarUDFImpl for LlmMarkerUdf {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
-        let [prompt, media, _, _] = arg_types else {
-            return plan_err!("vlm() requires prompt, media, model, and options_json");
+        let [prompt, second, _, _] = arg_types else {
+            if self.kind == TaskKind::Vision {
+                return plan_err!(
+                    "vlm() requires prompt, media, model, and options_json"
+                );
+            }
+            return plan_err!(
+                "{}() requires four arguments for this signature",
+                self.name()
+            );
         };
         let prompt = if prompt.is_string() {
             prompt.clone()
         } else {
             DataType::Utf8
         };
-        // Preserve the actual type and child field metadata for media validation.
-        let media = if media.is_null() {
+        // Candidate and media validation need the original type and field metadata.
+        let second = if second.is_null() {
             DataType::Utf8
         } else {
-            media.clone()
+            second.clone()
         };
-        Ok(vec![prompt, media, DataType::Utf8, DataType::Utf8])
+        Ok(vec![prompt, second, DataType::Utf8, DataType::Utf8])
     }
 
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType> {
-        if self.kind == TaskKind::Embed {
-            return plan_err!("embed() requires a dimension in constant options_json");
+        match self.kind {
+            TaskKind::Embed => {
+                plan_err!("embed() requires a dimension in constant options_json")
+            }
+            TaskKind::Rerank => Ok(DataType::Float32),
+            _ => Ok(DataType::Utf8),
         }
-        Ok(DataType::Utf8)
     }
 
     fn return_field_from_args(&self, args: ReturnFieldArgs<'_>) -> Result<FieldRef> {
         if self.kind == TaskKind::Vision
             && let Some(media) = args.arg_fields.get(1)
         {
-            validate_media_field(media)?;
+            validate_media_field(media, self.kind)?;
         }
         let [(model_index, model_name), (options_index, options_name)] =
-            config_args(self.kind);
+            config_args(args.arg_fields.len());
         if let Some(Some(value)) = args.scalar_arguments.get(model_index) {
             required_string(value, self.kind, model_name)?;
         }
-        let (options, schema) = match args.scalar_arguments.get(options_index) {
-            Some(Some(value)) => {
-                let (options, _, schema) =
-                    LlmOptions::parse(required_string(value, self.kind, options_name)?)?;
-                (options, schema)
-            }
-            _ => (LlmOptions::default(), None),
+        let parsed = match args.scalar_arguments.get(options_index) {
+            Some(Some(value)) => LlmOptions::parse(
+                required_string(value, self.kind, options_name)?,
+                self.kind,
+            )?,
+            _ => ParsedOptions::default(),
         };
-        options.output_field(self.kind, self.name(), schema.as_ref())
+        let has_media = match self.kind {
+            TaskKind::Vision => true,
+            TaskKind::Embed if args.arg_fields.len() == 4 => {
+                validate_media_field(&args.arg_fields[1], self.kind)?;
+                true
+            }
+            TaskKind::Rerank if args.arg_fields.len() == 4 => {
+                is_rerank_media(&args.arg_fields[1], parsed.candidate_type)?
+            }
+            _ => false,
+        };
+        parsed.options.output_field(
+            self.kind,
+            has_media,
+            self.name(),
+            parsed.schema.as_ref(),
+        )
     }
 
     fn invoke_with_args(&self, _args: ScalarFunctionArgs) -> Result<ColumnarValue> {
@@ -115,8 +154,8 @@ impl ScalarUDFImpl for LlmMarkerUdf {
     }
 }
 
-fn config_args(kind: TaskKind) -> [(usize, &'static str); 2] {
-    let model = if kind == TaskKind::Vision { 2 } else { 1 };
+fn config_args(arity: usize) -> [(usize, &'static str); 2] {
+    let model = if arity == 4 { 2 } else { 1 };
     [(model, "model"), (model + 1, "options_json")]
 }
 
@@ -138,21 +177,42 @@ fn constant_string_error<T>(kind: TaskKind, name: &str) -> Result<T> {
     )
 }
 
-pub(super) fn validate_media_field(field: &Field) -> Result<()> {
-    let item = match field.data_type() {
+fn media_item(field: &Field) -> &Field {
+    match field.data_type() {
         DataType::List(item)
         | DataType::LargeList(item)
         | DataType::FixedSizeList(item, _) => item,
         _ => field,
-    };
-    if item.data_type().is_string()
-        || (matches!(item.data_type(), DataType::Struct(_))
-            && item.try_extension_type::<MediaRefType>().is_ok())
-    {
+    }
+}
+
+fn is_media_ref(field: &Field) -> bool {
+    matches!(field.data_type(), DataType::Struct(_))
+        && field.try_extension_type::<MediaRefType>().is_ok()
+}
+
+pub(super) fn validate_media_field(field: &Field, kind: TaskKind) -> Result<()> {
+    let item = media_item(field);
+    if item.data_type().is_string() || is_media_ref(item) {
         return Ok(());
     }
     plan_err!(
-        "vlm() media must be a string URI or a df.media_ref v1 field, or a List, LargeList, or FixedSizeList of either, got {}",
+        "{}() media must be a string URI or a df.media_ref v1 field, or a List, LargeList, or FixedSizeList of either, got {}",
+        kind.function(),
+        field.data_type()
+    )
+}
+
+fn is_rerank_media(field: &Field, candidate_type: CandidateType) -> Result<bool> {
+    if candidate_type == CandidateType::Media || is_media_ref(media_item(field)) {
+        validate_media_field(field, TaskKind::Rerank)?;
+        return Ok(true);
+    }
+    if field.data_type().is_string() || field.data_type().is_null() {
+        return Ok(false);
+    }
+    plan_err!(
+        "rerank() candidate must be text or df.media_ref, or use candidate_type \"media\" for URI lists, got {}",
         field.data_type()
     )
 }
@@ -166,8 +226,9 @@ impl ExprPlanner for MarkerExprPlanner {
         mut expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
+        let options_index = config_args(expr.args.len())[1].0;
         if let Some(marker) = expr.func.inner().downcast_ref::<LlmMarkerUdf>()
-            && let Some(options) = expr.args.get_mut(config_args(marker.kind)[1].0)
+            && let Some(options) = expr.args.get_mut(options_index)
             && !matches!(options, Expr::Literal(..))
             && !options.any_column_refs()
             && !options.contains_outer()
@@ -187,10 +248,14 @@ impl ExprPlanner for MarkerExprPlanner {
                 .and_then(|expr| simplifier.simplify(expr))
                 && (marker.kind != TaskKind::Chat
                     || literal_string(&folded, marker.kind, "options_json")
-                        .and_then(LlmOptions::parse)
-                        .is_ok_and(|(options, _, schema)| {
-                            options.on_error == OnError::Envelope || schema.is_some()
-                        }))
+                        .and_then(|json| LlmOptions::parse(json, marker.kind))
+                        .is_ok_and(
+                            |ParsedOptions {
+                                 options, schema, ..
+                             }| {
+                                options.on_error == OnError::Envelope || schema.is_some()
+                            },
+                        ))
             {
                 *options = folded;
             }
@@ -204,7 +269,7 @@ impl ExprPlanner for MarkerExprPlanner {
 pub struct LlmNode {
     input: LogicalPlan,
     prompt_expr: Expr,
-    media_expr: Option<Expr>,
+    secondary: Option<SecondaryExpr>,
     kind: TaskKind,
     model: String,
     options_json: String,
@@ -212,12 +277,33 @@ pub struct LlmNode {
     schema: DFSchemaRef,
 }
 
+#[derive(Debug, Clone, Eq, PartialEq, Hash, PartialOrd)]
+enum SecondaryExpr {
+    Media(Expr),
+    Candidate(Expr),
+}
+
+impl SecondaryExpr {
+    fn expr(&self) -> &Expr {
+        match self {
+            Self::Media(expr) | Self::Candidate(expr) => expr,
+        }
+    }
+
+    fn with_expr(&self, expr: Expr) -> Self {
+        match self {
+            Self::Media(_) => Self::Media(expr),
+            Self::Candidate(_) => Self::Candidate(expr),
+        }
+    }
+}
+
 impl PartialOrd for LlmNode {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         (
             &self.input,
             &self.prompt_expr,
-            &self.media_expr,
+            &self.secondary,
             self.kind,
             &self.model,
             &self.options_json,
@@ -226,7 +312,7 @@ impl PartialOrd for LlmNode {
             .partial_cmp(&(
                 &other.input,
                 &other.prompt_expr,
-                &other.media_expr,
+                &other.secondary,
                 other.kind,
                 &other.model,
                 &other.options_json,
@@ -267,13 +353,23 @@ impl LlmNode {
     }
 
     pub(super) fn media_expr(&self) -> Option<&Expr> {
-        self.media_expr.as_ref()
+        match &self.secondary {
+            Some(SecondaryExpr::Media(expr)) => Some(expr),
+            _ => None,
+        }
+    }
+
+    pub(super) fn candidate_expr(&self) -> Option<&Expr> {
+        match &self.secondary {
+            Some(SecondaryExpr::Candidate(expr)) => Some(expr),
+            _ => None,
+        }
     }
 
     fn try_new(
         input: LogicalPlan,
         prompt_expr: Expr,
-        media_expr: Option<Expr>,
+        secondary: Option<SecondaryExpr>,
         kind: TaskKind,
         model: String,
         options_json: String,
@@ -291,7 +387,7 @@ impl LlmNode {
         Ok(Self {
             input,
             prompt_expr,
-            media_expr,
+            secondary,
             kind,
             model,
             options_json,
@@ -316,7 +412,7 @@ impl UserDefinedLogicalNodeCore for LlmNode {
 
     fn expressions(&self) -> Vec<Expr> {
         std::iter::once(self.prompt_expr.clone())
-            .chain(self.media_expr.clone())
+            .chain(self.secondary.as_ref().map(|input| input.expr().clone()))
             .collect()
     }
 
@@ -340,8 +436,8 @@ impl UserDefinedLogicalNodeCore for LlmNode {
                 "LlmProject requires one prompt expression and one input"
             );
         };
-        let media_expr = exprs.next();
-        if media_expr.is_some() != self.media_expr.is_some() || exprs.next().is_some() {
+        let second = exprs.next();
+        if second.is_some() != self.secondary.is_some() || exprs.next().is_some() {
             return internal_err!(
                 "LlmProject received an unexpected number of expressions"
             );
@@ -349,7 +445,10 @@ impl UserDefinedLogicalNodeCore for LlmNode {
         Self::try_new(
             input,
             prompt_expr,
-            media_expr,
+            self.secondary
+                .as_ref()
+                .zip(second)
+                .map(|(input, expr)| input.with_expr(expr)),
             self.kind,
             self.model.clone(),
             self.options_json.clone(),
@@ -371,7 +470,9 @@ impl UserDefinedLogicalNodeCore for LlmNode {
             .copied()
             .filter(|index| *index < schema.fields().len())
             .collect::<BTreeSet<_>>();
-        for expr in std::iter::once(&self.prompt_expr).chain(self.media_expr.as_ref()) {
+        for expr in std::iter::once(&self.prompt_expr)
+            .chain(self.secondary.as_ref().map(SecondaryExpr::expr))
+        {
             for column in expr.column_refs() {
                 required.insert(schema.index_of_column(column).ok()?);
             }
@@ -421,7 +522,7 @@ fn validate_usage(plan: &LogicalPlan) -> Result<bool> {
                 if !projection {
                     return plan_err!("{}() can only be used in a projection", kind.function());
                 }
-                for (index, name) in config_args(kind) {
+                for (index, name) in config_args(call.args.len()) {
                     if call.args.get(index).is_some_and(|arg| {
                         arg.any_column_refs() || arg.contains_outer() || arg.is_volatile()
                     }) {
@@ -506,49 +607,71 @@ impl OptimizerRule for LlmProjectRule {
                 let Expr::ScalarFunction(ScalarFunction { args, .. }) = expr else {
                     unreachable!("marker is a scalar function")
                 };
-                let (prompt, media, model, options) = match kind {
-                    TaskKind::Vision => {
+                let (prompt, second, model, options) = match (kind, args.len()) {
+                    (TaskKind::Vision | TaskKind::Rerank | TaskKind::Embed, 4) => {
                         let Ok([prompt, media, model, options]): Result<[_; 4], _> =
                             args.try_into()
                         else {
-                            return plan_err!(
-                                "vlm() requires prompt, media, model, and options_json"
-                            );
+                            unreachable!("arity was checked")
                         };
                         (prompt, Some(media), model, options)
                     }
-                    TaskKind::Chat | TaskKind::Embed => {
+                    (TaskKind::Chat | TaskKind::Embed, 3) => {
                         let Ok([prompt, model, options]): Result<[_; 3], _> =
                             args.try_into()
                         else {
-                            return plan_err!(
-                                "{}() requires prompt, model, and options_json",
-                                kind.function()
-                            );
+                            unreachable!("arity was checked")
                         };
                         (prompt, None, model, options)
                     }
+                    _ => {
+                        return plan_err!(
+                            "Incorrect number of arguments for {}()",
+                            kind.function()
+                        );
+                    }
                 };
                 let model = literal_string(&model, kind, "model")?.to_owned();
-                let (typed_options, options, schema) =
-                    LlmOptions::parse(literal_string(&options, kind, "options_json")?)?;
+                let ParsedOptions {
+                    options: typed_options,
+                    canonical: options,
+                    schema,
+                    candidate_type,
+                } = LlmOptions::parse(
+                    literal_string(&options, kind, "options_json")?,
+                    kind,
+                )?;
+                let secondary = match second {
+                    Some(expr) if kind == TaskKind::Rerank => {
+                        let (_, field) = expr.to_field(input.schema().as_ref())?;
+                        if is_rerank_media(field.as_ref(), candidate_type)? {
+                            Some(SecondaryExpr::Media(expr))
+                        } else {
+                            Some(SecondaryExpr::Candidate(expr))
+                        }
+                    }
+                    Some(expr) => Some(SecondaryExpr::Media(expr)),
+                    None => None,
+                };
                 self.registry.resolve(typed_options.provider.as_deref())?;
                 let reusable = typed_options.deduplicate.unwrap_or(true)
                     && !prompt.is_volatile()
-                    && !media.as_ref().is_some_and(Expr::is_volatile);
+                    && !secondary
+                        .as_ref()
+                        .is_some_and(|input| input.expr().is_volatile());
                 if reusable
                     && let Some((_, _, _, _, _, output)) = extracted.iter().find(
                         |(
                             prior_kind,
                             prior_prompt,
-                            prior_media,
+                            prior_secondary,
                             prior_model,
                             prior_options,
                             _,
                         )| {
                             prior_kind == &kind
                                 && prior_prompt == &prompt
-                                && prior_media == &media
+                                && prior_secondary == &secondary
                                 && prior_model == &model
                                 && prior_options == &options
                         },
@@ -574,21 +697,27 @@ impl OptimizerRule for LlmProjectRule {
                     extracted.push((
                         kind,
                         prompt.clone(),
-                        media.clone(),
+                        secondary.clone(),
                         model.clone(),
                         options.clone(),
                         output.clone(),
                     ));
                 }
+                let has_media = matches!(secondary, Some(SecondaryExpr::Media(_)));
                 input = Arc::new(LogicalPlan::Extension(Extension {
                     node: Arc::new(LlmNode::try_new(
                         input.as_ref().clone(),
                         prompt,
-                        media,
+                        secondary,
                         kind,
                         model,
                         options,
-                        typed_options.output_field(kind, &output, schema.as_ref())?,
+                        typed_options.output_field(
+                            kind,
+                            has_media,
+                            &output,
+                            schema.as_ref(),
+                        )?,
                     )?),
                 }));
                 Ok(Transformed::yes(Expr::Column(Column::from_name(output))))

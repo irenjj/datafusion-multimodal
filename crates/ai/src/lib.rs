@@ -14,6 +14,8 @@ mod checkpoint;
 pub mod llm;
 mod media;
 #[cfg(feature = "runtime")]
+mod mp4;
+#[cfg(feature = "runtime")]
 mod sanitize;
 
 pub use checkpoint::{
@@ -22,6 +24,8 @@ pub use checkpoint::{
 #[cfg(feature = "runtime")]
 pub use media::ObjectStoreMediaResolver;
 pub use media::{MediaByteRange, MediaResolver, ResolvedMedia};
+#[cfg(feature = "runtime")]
+pub use mp4::mp4_keyframe_refs_udf;
 
 /// Stable wire codes for inference failures.
 ///

@@ -4,6 +4,8 @@
 
 use bytes::Bytes;
 use datafusion_common::DataFusionError;
+use jpeg_decoder::{Decoder, ImageInfo, PixelFormat};
+use jpeg_encoder::{ColorType, Encoder};
 
 use super::*;
 
@@ -12,6 +14,7 @@ const PNG: &[u8] = include_bytes!("../../../tests/fixtures/vision.png");
 const JPEG: &[u8] = include_bytes!("../../../tests/fixtures/vision.jpeg");
 const GIF: &[u8] = include_bytes!("../../../tests/fixtures/vision.gif");
 const WEBP: &[u8] = include_bytes!("../../../tests/fixtures/vision.webp");
+pub(super) const PANIC_SUFFIX: &[u8] = b"df test: panic during JPEG decode";
 
 fn media(bytes: &[u8]) -> ResolvedMedia {
     ResolvedMedia {
@@ -19,6 +22,22 @@ fn media(bytes: &[u8]) -> ResolvedMedia {
         mime: None,
         etag: None,
     }
+}
+
+fn prepare(
+    media: &mut ResolvedMedia,
+    edge: u32,
+    limit: u64,
+    fallback: ImageResizeFallback,
+) -> Result<()> {
+    prepare_image(
+        media,
+        edge,
+        limit,
+        fallback,
+        ImageOutputFormat::Preserve,
+        85,
+    )
 }
 
 fn zlib(bytes: &[u8]) -> Vec<u8> {
@@ -68,15 +87,19 @@ fn assert_exec_error(bytes: &[u8], limit: u64, expected: &str) {
 type DecodedPng = ((usize, usize), PngColor, Vec<Vec<u8>>);
 
 fn decode(bytes: &[u8]) -> Result<DecodedPng> {
-    let ImageDecision::Resize(png) = inspect(bytes, LIMIT)? else {
+    let ImageDecision::Png(png) = inspect(bytes, LIMIT)? else {
         panic!("expected a supported PNG");
     };
     let mut rows = png.rows();
-    let pixels = (0..png.height)
+    let pixels = (0..png.raster.height)
         .map(|_| rows.read(true).map(<[u8]>::to_vec))
         .collect::<Result<_>>()?;
     rows.finish()?;
-    Ok(((png.width, png.height), png.color, pixels))
+    Ok((
+        (png.raster.width, png.raster.height),
+        png.raster.color,
+        pixels,
+    ))
 }
 
 #[test]
@@ -334,5 +357,378 @@ fn large_landscape_and_small_images_keep_aspect_ratio() -> Result<()> {
     let mut resized = media(&narrow);
     prepare(&mut resized, 16, LIMIT, ImageResizeFallback::Error)?;
     assert_eq!(decode(&resized.bytes)?.0, (1, 16));
+    Ok(())
+}
+
+fn fixture_jpeg(
+    width: u16,
+    height: u16,
+    pixels: &[u8],
+    color: ColorType,
+    progressive: bool,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = Encoder::new(&mut bytes, 90);
+    encoder.set_progressive(progressive);
+    encoder.encode(pixels, width, height, color).unwrap();
+    bytes
+}
+
+fn decode_jpeg(bytes: &[u8]) -> (ImageInfo, Vec<u8>) {
+    let mut decoder = Decoder::new(bytes);
+    let pixels = decoder.decode().unwrap();
+    let info = decoder.info().unwrap();
+    assert_eq!(
+        pixels.len(),
+        usize::from(info.width)
+            * usize::from(info.height)
+            * info.pixel_format.pixel_bytes()
+    );
+    (info, pixels)
+}
+
+#[test]
+fn chooses_resize_transcode_or_byte_preservation() -> Result<()> {
+    use ImageOutputFormat::{Jpeg, Png, Preserve};
+    let large_jpeg = fixture_jpeg(
+        33,
+        17,
+        &[120, 200, 160].repeat(33 * 17),
+        ColorType::Rgb,
+        false,
+    );
+    for (bytes, from, width, height) in
+        [(PNG, Png, 33, 17), (&large_jpeg[..], Jpeg, 33, 17)]
+    {
+        for output in [Preserve, Png, Jpeg] {
+            for edge in [16, 33] {
+                let mut result = media(bytes);
+                result.mime = Some("application/octet-stream".into());
+                let original = result.bytes.as_ptr();
+                prepare_image(
+                    &mut result,
+                    edge,
+                    LIMIT,
+                    ImageResizeFallback::Error,
+                    output,
+                    85,
+                )?;
+                let to = if output == Preserve { from } else { output };
+                assert_eq!(result.bytes.as_ptr() == original, from == to && edge == 33);
+                if from == to && edge == 33 {
+                    assert_eq!(result.bytes.as_ref(), bytes);
+                }
+                let dimensions = if to == Jpeg {
+                    assert_eq!(result.mime.as_deref(), Some("image/jpeg"));
+                    let (jpeg, _) = decode_jpeg(&result.bytes);
+                    assert_eq!(jpeg.pixel_format, PixelFormat::RGB24);
+                    assert!(result.bytes.windows(2).any(|marker| marker == b"\xff\xc0"));
+                    (jpeg.width as usize, jpeg.height as usize)
+                } else {
+                    assert_eq!(result.mime.as_deref(), Some(PNG_MIME));
+                    decode(&result.bytes)?.0
+                };
+                assert_eq!(
+                    dimensions,
+                    if edge == 16 { (16, 8) } else { (width, height) }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resizes_uhd_jpeg_using_the_pixel_budget_and_preserves_grayscale() -> Result<()> {
+    let (width, height) = (3840, 2160);
+    let jpeg = fixture_jpeg(
+        width,
+        height,
+        &[120, 200, 160].repeat(usize::from(width) * usize::from(height)),
+        ColorType::Rgb,
+        false,
+    );
+    let mut a = media(&jpeg);
+    let mut b = media(&jpeg);
+    for result in [&mut a, &mut b] {
+        prepare(result, 191, 8 << 20, ImageResizeFallback::Error)?;
+        let (output, _) = decode_jpeg(&result.bytes);
+        assert_eq!(output.width, 191);
+        assert!(
+            (f64::from(output.height) - 191.0 * f64::from(height) / f64::from(width))
+                .abs()
+                <= 1.0
+        );
+    }
+    assert_eq!(a.bytes, b.bytes);
+
+    let gray = fixture_jpeg(33, 17, &[133; 33 * 17], ColorType::Luma, true);
+    let mut gray = media(&gray);
+    prepare(&mut gray, 16, LIMIT, ImageResizeFallback::Error)?;
+    let (output, _) = decode_jpeg(&gray.bytes);
+    assert_eq!(
+        (output.width, output.height, output.pixel_format),
+        (16, 8, PixelFormat::L8)
+    );
+    assert!(gray.bytes.windows(2).any(|marker| marker == b"\xff\xc0"));
+    Ok(())
+}
+
+#[test]
+fn composites_png_alpha_and_trns_over_white_for_jpeg() -> Result<()> {
+    let rows = [&[0][..], &[20, 80, 140, 128].repeat(8)].concat().repeat(8);
+    let rgba = png_with_rows(8, 8, PngColor::Rgba, &rows);
+    let gray_alpha = png_with_rows(1, 32, PngColor::GrayAlpha, &[0, 37, 128].repeat(32));
+    let key = png_with_chunks(
+        (8, 8),
+        PngColor::Gray,
+        8,
+        0,
+        &[
+            (b"tRNS", &[0, 37]),
+            (
+                b"IDAT",
+                &zlib(&[0, 37, 37, 37, 37, 37, 37, 37, 37].repeat(8)),
+            ),
+        ],
+    );
+    for (bytes, expected) in [
+        (&rgba, &[137, 167, 197][..]),
+        (&gray_alpha, &[146]),
+        (&key, &[255]),
+    ] {
+        let mut image = media(bytes);
+        prepare_image(
+            &mut image,
+            16,
+            LIMIT,
+            ImageResizeFallback::Error,
+            ImageOutputFormat::Jpeg,
+            100,
+        )?;
+        let (decoded, pixels) = decode_jpeg(&image.bytes);
+        assert_eq!(decoded.pixel_format.pixel_bytes(), expected.len());
+        // Allow two levels for JPEG quantization and RGB round trips at quality 100.
+        assert!(
+            pixels.chunks_exact(expected.len()).all(|pixel| pixel
+                .iter()
+                .zip(expected)
+                .all(|(&actual, &expected)| actual.abs_diff(expected) <= 2)),
+            "{:?}",
+            &pixels[..expected.len()]
+        );
+    }
+    Ok(())
+}
+
+fn jpeg_marker(bytes: &[u8], code: u8) -> usize {
+    bytes
+        .windows(2)
+        .position(|pair| pair == [0xff, code])
+        .unwrap()
+}
+
+fn jpeg_segment_end(bytes: &[u8], marker: usize) -> usize {
+    marker + 2 + usize::from(u16::from_be_bytes([bytes[marker + 2], bytes[marker + 3]]))
+}
+
+#[test]
+fn rejects_truncation_at_multiple_offsets_and_codec_errors() {
+    let pixels = (0_u8..=255).cycle().take(96 * 48).collect::<Vec<_>>();
+    let jpeg = fixture_jpeg(96, 48, &pixels, ColorType::Luma, false);
+    let scan_start = jpeg_segment_end(&jpeg, jpeg_marker(&jpeg, 0xda));
+    let scan_end = jpeg.len() - 2;
+    assert!(scan_end - scan_start > 4);
+    for cut in [
+        16,
+        usize::midpoint(scan_start, scan_end),
+        scan_end - 1,
+        scan_end,
+    ] {
+        assert_exec_error(&jpeg[..cut], LIMIT, "JPEG");
+    }
+
+    let dqt = jpeg_marker(&jpeg, 0xdb);
+    let mut missing_quantization = jpeg.clone();
+    missing_quantization.drain(dqt..jpeg_segment_end(&jpeg, dqt));
+    assert!(inspect(&missing_quantization, LIMIT).is_ok());
+    assert_exec_error(
+        &missing_quantization,
+        LIMIT,
+        "invalid or truncated JPEG image",
+    );
+}
+
+#[test]
+fn bounds_decode_when_jpeg_scan_data_ends_early() -> Result<()> {
+    let image = fixture_jpeg(8, 24, &[128; 8 * 24], ColorType::Luma, false);
+    let sof = jpeg_marker(&image, 0xc0);
+    let scan_start = jpeg_segment_end(&image, jpeg_marker(&image, 0xda));
+    assert!(scan_start + 1 < image.len() - 2);
+    let mut too_tall = image.clone();
+    too_tall[sof + 5..sof + 7].copy_from_slice(&48u16.to_be_bytes());
+    let early_eoi = [&image[..=scan_start], b"\xff\xd9"].concat();
+
+    const PIXEL_LIMIT: u64 = 1024;
+    for (bytes, height) in [(&too_tall, 48), (&early_eoi, 24)] {
+        let ImageDecision::Jpeg(source) = inspect(bytes, PIXEL_LIMIT)? else {
+            panic!("expected a supported JPEG");
+        };
+        assert_eq!(
+            (source.width, source.height, source.color),
+            (8, height, PngColor::Gray)
+        );
+        match jpeg::decode(bytes, source, PIXEL_LIMIT) {
+            Ok(Some(pixels)) => {
+                assert_eq!(pixels.len(), 8 * height);
+                assert!(pixels.len() as u64 <= PIXEL_LIMIT);
+            }
+            Err(DataFusionError::Execution(_)) => {}
+            other => {
+                panic!("expected a bounded grayscale decode or row error, got {other:?}")
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_malformed_jpeg_and_applies_fallback_to_unsupported_frames() -> Result<()> {
+    let sof = jpeg_marker(JPEG, 0xc0);
+    let data_start = jpeg_segment_end(JPEG, jpeg_marker(JPEG, 0xda));
+    assert_exec_error(&JPEG[..JPEG.len() - 2], LIMIT, "JPEG");
+    let truncated = [&JPEG[..data_start], b"\xff\xd9"].concat();
+    assert_exec_error(&truncated, LIMIT, "JPEG");
+    let mut oversized = JPEG.to_vec();
+    oversized[sof + 5..sof + 9].fill(0xff);
+    assert_exec_error(&oversized, LIMIT, "image dimensions");
+    let mut wrong_component_count = JPEG.to_vec();
+    wrong_component_count[sof + 9] = 4;
+    assert_exec_error(&wrong_component_count, LIMIT, "JPEG");
+
+    for (marker, precision) in [(0xc1, 12), (0xc3, 8), (0xc9, 8)] {
+        let mut unsupported = JPEG.to_vec();
+        unsupported[sof + 1] = marker;
+        unsupported[sof + 4] = precision;
+        let mut image = media(&unsupported);
+        let original = image.bytes.as_ptr();
+        prepare_image(
+            &mut image,
+            16,
+            LIMIT,
+            ImageResizeFallback::Passthrough,
+            ImageOutputFormat::Png,
+            85,
+        )?;
+        assert_eq!(image.mime.as_deref(), Some("image/jpeg"));
+        assert_eq!(image.bytes.as_ptr(), original);
+        let error =
+            prepare(&mut image, 16, LIMIT, ImageResizeFallback::Error).unwrap_err();
+        assert!(error.to_string().contains("unsupported for JPEG"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn decode_panic_is_a_non_retryable_media_row_error() -> Result<()> {
+    use std::sync::Arc;
+
+    use arrow::array::{Array, AsArray, StringArray};
+    use arrow::record_batch::RecordBatch;
+    use async_trait::async_trait;
+    use datafusion_execution::{TaskContext, config::SessionConfig};
+    use datafusion_physical_expr::expressions::Column;
+    use datafusion_physical_plan::{ExecutionPlan, test::TestMemoryExec};
+    use futures::TryStreamExt;
+
+    use crate::llm::{LlmExec, LlmProviderRegistry, MediaPlan, MockLlmBackend, TaskKind};
+    use crate::{MediaRef, MediaResolver};
+
+    #[derive(Debug)]
+    struct Resolver;
+
+    #[async_trait]
+    impl MediaResolver for Resolver {
+        async fn resolve(
+            &self,
+            reference: &MediaRef,
+            _: Option<u64>,
+        ) -> Result<ResolvedMedia> {
+            let mut image = media(JPEG);
+            if reference.uri.ends_with("/panic") {
+                image = media(&[JPEG, PANIC_SUFFIX].concat());
+            }
+            Ok(image)
+        }
+    }
+
+    let batch = RecordBatch::try_from_iter([
+        (
+            "prompt",
+            Arc::new(StringArray::from(vec!["before", "panic", "after"]))
+                as arrow::array::ArrayRef,
+        ),
+        (
+            "media",
+            Arc::new(StringArray::from(vec![
+                "memory://test/before",
+                "memory://test/panic",
+                "memory://test/after",
+            ])),
+        ),
+    ])?;
+    let schema = batch.schema();
+    let input = TestMemoryExec::try_new_exec(&[vec![batch]], schema, None)?;
+    let registry = LlmProviderRegistry::default();
+    registry.register("mock", Arc::new(MockLlmBackend))?;
+    let task = Arc::new(
+        TaskContext::default().with_session_config(
+            SessionConfig::new()
+                .with_extension(Arc::new(registry))
+                .with_extension(Arc::new(Arc::new(Resolver) as Arc<dyn MediaResolver>)),
+        ),
+    );
+    let exec = LlmExec::try_new_task_from_task_context(
+        input,
+        Arc::new(Column::new("prompt", 0)),
+        Some(MediaPlan::new(Arc::new(Column::new("media", 1)))),
+        TaskKind::Vision,
+        "test".into(),
+        r#"{"provider":"mock","inflight_limit":1,"on_error":"envelope","image_max_edge":16}"#,
+        "answer".into(),
+        &task,
+    )?;
+    let batches = exec.execute(0, task)?.try_collect::<Vec<_>>().await?;
+    let actual: Vec<_> = batches
+        .iter()
+        .flat_map(|batch| {
+            let envelope = batch.column(2).as_struct();
+            let answers = envelope.column(0).as_string::<i32>();
+            let codes = envelope.column(1).as_string::<i32>();
+            let messages = envelope.column(2).as_string::<i32>();
+            let retryable = envelope.column(3).as_boolean();
+            (0..batch.num_rows()).map(move |row| {
+                (
+                    answers.is_valid(row).then(|| answers.value(row)),
+                    codes.is_valid(row).then(|| codes.value(row)),
+                    messages.is_valid(row).then(|| messages.value(row)),
+                    retryable.is_valid(row).then(|| retryable.value(row)),
+                )
+            })
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (Some("mock[test]: before"), None, None, None),
+            (
+                None,
+                Some("PERMANENT_HTTP"),
+                Some("media: Execution error: image processing task failed"),
+                Some(false)
+            ),
+            (Some("mock[test]: after"), None, None, None),
+        ]
+    );
     Ok(())
 }

@@ -34,6 +34,9 @@ use object_store::{ObjectStoreExt, memory::InMemory, path::Path};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, advance, timeout};
 
+#[path = "runtime/multimodal.rs"]
+mod multimodal;
+
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn input(prompts: &[Option<&str>]) -> Result<Arc<dyn ExecutionPlan>> {
@@ -746,9 +749,10 @@ async fn vision_envelopes_keep_struct_references_and_failures_aligned() -> Resul
 async fn vision_resize_isolates_mixed_formats_and_honors_fallback() -> Result<()> {
     static PNG: &[u8] = include_bytes!("fixtures/vision.png");
     static JPEG: &[u8] = include_bytes!("fixtures/vision.jpeg");
+    static WEBP: &[u8] = include_bytes!("fixtures/vision.webp");
 
     #[derive(Debug)]
-    struct Resolver;
+    struct Resolver(bytes::Bytes);
 
     #[async_trait]
     impl MediaResolver for Resolver {
@@ -757,43 +761,71 @@ async fn vision_resize_isolates_mixed_formats_and_honors_fallback() -> Result<()
             media: &MediaRef,
             _: Option<u64>,
         ) -> Result<ResolvedMedia> {
-            let (bytes, mime) = match media.uri.as_str() {
-                "memory://test/png" => (PNG, "application/octet-stream"),
-                "memory://test/jpeg" => (JPEG, "image/pjpeg"),
-                "memory://test/broken" => (&PNG[..32], "image/png"),
+            let bytes = match media.uri.as_str() {
+                "memory://test/png" => PNG,
+                "memory://test/small-jpeg" => JPEG,
+                "memory://test/webp" => WEBP,
+                "memory://test/broken" => &JPEG[..JPEG.len() - 2],
+                "memory://test/large-jpeg" => {
+                    return Ok(ResolvedMedia {
+                        bytes: self.0.clone(),
+                        mime: Some("image/pjpeg".into()),
+                        etag: None,
+                    });
+                }
                 uri => panic!("unexpected input media {uri}"),
             };
             Ok(ResolvedMedia {
                 bytes: bytes::Bytes::from_static(bytes),
-                mime: Some(mime.into()),
+                mime: None,
                 etag: None,
             })
         }
     }
 
+    let mut large_jpeg = Vec::new();
+    jpeg_encoder::Encoder::new(&mut large_jpeg, 85)
+        .encode(
+            &[110, 75, 220].repeat(96 * 48),
+            96,
+            48,
+            jpeg_encoder::ColorType::Rgb,
+        )
+        .unwrap();
+    let large_jpeg = bytes::Bytes::from(large_jpeg);
+    let jpeg_dimensions = |bytes: &[u8]| {
+        let mut decoder = jpeg_decoder::Decoder::new(bytes);
+        let pixels = decoder.decode().unwrap();
+        let info = decoder.info().unwrap();
+        assert_eq!(
+            pixels.len(),
+            usize::from(info.width)
+                * usize::from(info.height)
+                * info.pixel_format.pixel_bytes()
+        );
+        (info.width, info.height)
+    };
     for (options, strict) in [
         (
-            r#"{"provider":"script","batch_size":3,"on_error":"envelope","image_max_edge":33}"#,
+            r#"{"provider":"script","batch_size":5,"on_error":"envelope","image_max_edge":16}"#,
             false,
         ),
         (
-            r#"{"provider":"script","batch_size":3,"on_error":"envelope","image_max_edge":16,"image_resize_fallback":"error"}"#,
+            r#"{"provider":"script","batch_size":5,"on_error":"envelope","image_max_edge":16,"image_output_format":"jpeg","image_resize_fallback":"error"}"#,
             true,
         ),
     ] {
+        let prompts = ["large-jpeg", "small-jpeg", "png", "webp", "broken"];
         let batch = RecordBatch::try_from_iter([
             (
                 "text",
-                Arc::new(StringArray::from(vec!["png", "jpeg", "broken"]))
-                    as arrow::array::ArrayRef,
+                Arc::new(StringArray::from(prompts.to_vec())) as arrow::array::ArrayRef,
             ),
             (
                 "media",
-                Arc::new(StringArray::from(vec![
-                    "memory://test/png",
-                    "memory://test/jpeg",
-                    "memory://test/broken",
-                ])),
+                Arc::new(StringArray::from_iter_values(
+                    prompts.map(|prompt| format!("memory://test/{prompt}")),
+                )),
             ),
         ])?;
         let schema = batch.schema();
@@ -804,7 +836,7 @@ async fn vision_resize_isolates_mixed_formats_and_honors_fallback() -> Result<()
                 SessionConfig::new()
                     .with_extension(Arc::new(registry))
                     .with_extension(Arc::new(
-                        Arc::new(Resolver) as Arc<dyn MediaResolver>
+                        Arc::new(Resolver(large_jpeg.clone())) as Arc<dyn MediaResolver>
                     )),
             ),
         );
@@ -821,25 +853,32 @@ async fn vision_resize_isolates_mixed_formats_and_honors_fallback() -> Result<()
         let collect = exec.execute(0, ctx)?.try_collect::<Vec<_>>();
         let (batches, ()) = tokio::join!(collect, async {
             let attempt = next_attempt(&mut attempts).await;
-            let png = &attempt.media[0].as_ref().unwrap()[0];
+            assert_eq!(attempt.prompts, prompts[..if strict { 3 } else { 4 }]);
+            let image = |row: usize| &attempt.media[row].as_ref().unwrap()[0];
+            for (row, width, height) in [(0, 16, 8), (1, 3, 2)] {
+                let jpeg = image(row);
+                assert_eq!(jpeg.mime.as_deref(), Some("image/jpeg"));
+                assert_eq!(jpeg_dimensions(&jpeg.bytes), (width, height));
+            }
+            assert_ne!(image(0).bytes.as_ptr(), large_jpeg.as_ptr());
+            assert_eq!(image(1).bytes.as_ptr(), JPEG.as_ptr());
+            let png = image(2);
             if strict {
-                assert_eq!(attempt.prompts, ["png"]);
+                assert_eq!(png.mime.as_deref(), Some("image/jpeg"));
+                assert_eq!(jpeg_dimensions(&png.bytes), (16, 8));
+            } else {
                 assert_eq!(png.mime.as_deref(), Some("image/png"));
                 assert_eq!(&png.bytes[16..24], &[0, 0, 0, 16, 0, 0, 0, 8]);
-            } else {
-                assert_eq!(attempt.prompts, ["png", "jpeg"]);
-                assert_eq!(png.bytes.as_ptr(), PNG.as_ptr());
-                assert_eq!(png.mime.as_deref(), Some("application/octet-stream"));
-                let jpeg = &attempt.media[1].as_ref().unwrap()[0];
-                assert_eq!(jpeg.bytes.as_ptr(), JPEG.as_ptr());
-                assert_eq!(jpeg.mime.as_deref(), Some("image/pjpeg"));
+                let webp = image(3);
+                assert_eq!(webp.bytes.as_ptr(), WEBP.as_ptr());
+                assert_eq!(webp.mime.as_deref(), Some("image/webp"));
             }
             attempt.succeed();
         });
         let batches = batches?;
         let envelope = batches
             .iter()
-            .find(|batch| batch.num_rows() == 3)
+            .find(|batch| batch.num_rows() == 5)
             .unwrap()
             .column(2)
             .as_struct();
@@ -849,7 +888,13 @@ async fn vision_resize_isolates_mixed_formats_and_honors_fallback() -> Result<()
                 .as_string::<i32>()
                 .iter()
                 .collect::<Vec<_>>(),
-            [Some("answer:png"), (!strict).then_some("answer:jpeg"), None,]
+            [
+                Some("answer:large-jpeg"),
+                Some("answer:small-jpeg"),
+                Some("answer:png"),
+                (!strict).then_some("answer:webp"),
+                None
+            ],
         );
         assert_eq!(
             envelope
@@ -859,24 +904,26 @@ async fn vision_resize_isolates_mixed_formats_and_honors_fallback() -> Result<()
                 .collect::<Vec<_>>(),
             [
                 None,
+                None,
+                None,
                 strict.then_some("PERMANENT_HTTP"),
-                Some("PERMANENT_HTTP"),
-            ]
+                Some("PERMANENT_HTTP")
+            ],
         );
         assert_eq!(
             envelope.column(3).as_boolean().iter().collect::<Vec<_>>(),
-            [None, strict.then_some(false), Some(false),]
+            [None, None, None, strict.then_some(false), Some(false)],
         );
         let messages = envelope.column(2).as_string::<i32>();
-        assert!(messages.value(2).contains("PNG IHDR"));
+        assert!(messages.value(4).contains("JPEG"));
         if strict {
-            assert!(messages.value(1).contains("unsupported for JPEG"));
+            assert!(messages.value(3).contains("unsupported for WebP"));
         }
         for message in messages.iter().flatten() {
             assert!(message.starts_with("media: "));
             assert!(!message.contains(['\n', '\r']) && !message.contains("://"));
         }
-        assert_eq!(submitted(&exec), if strict { 1 } else { 2 });
+        assert_eq!(submitted(&exec), if strict { 3 } else { 4 });
         assert_no_attempt(&mut attempts);
     }
     Ok(())

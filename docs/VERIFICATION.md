@@ -17,8 +17,8 @@ tests() { cargo nextest run --locked --cargo-profile ci -p "$@"; }
 | --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | ai-contract     | `lint datafusion-ai --no-default-features` and `tests datafusion-ai --no-default-features` (includes `--test contract`)                                                                                                                                    | `PROPTEST_CASES=4096 PROPTEST_RNG_SEED=2026 cargo test --locked -p datafusion-ai --no-default-features --test contract`. Mutate envelope or schema validation when it changes.                  |
 | ai-runtime      | `lint datafusion-ai` and `tests datafusion-ai` with default `runtime`. Nextest runs the LLM unit tests and the `contract` and `runtime` targets.                                                                                                           | `cargo test --locked --profile ci -p datafusion-ai --test runtime` replays worker decode, checkpoint, concurrency, retry and cancellation cases.                                                |
-| ai-http         | `lint datafusion-ai --features http` and `tests datafusion-ai --features http`. Loopback tests cover chat, embedding batches and vision data URIs.                                                                                                         | `cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features http --test http`. Check core wiring with `lint datafusion --features ai-http`.                                      |
-| core-ai-http    | `cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm` covers embedding and vision through SQL and generated Parquet.                                                                                                 | [Replay loopback TLS with a custom CA](#ai-custom-ca-loopback).                                                                                                                                 |
+| ai-http         | `lint datafusion-ai --features http` and `tests datafusion-ai --features http`. Loopback tests cover chat, text and image embeddings, vision, and reranking.                                                                                               | `cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features http --test http`. Check core wiring with `lint datafusion --features ai-http`.                                      |
+| core-ai-http    | `cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm` covers embedding, vision, and reranking through SQL and generated Parquet.                                                                                     | [Replay loopback TLS with a custom CA](#ai-custom-ca-loopback).                                                                                                                                 |
 | lake-storage    | `lint datafusion-lake` and `tests datafusion-lake`. Covers pinned Lance and Paimon scans, split replay, scalar pushdown, descriptor-only media projection and bounded resolution.                                                                          | Replay `cargo nextest run --locked --cargo-profile ci -p datafusion-lake --test readonly_scan --test split_contract` using generated local fixtures.                                            |
 | dist-checkpoint | `lint datafusion-dist --features ai` and `tests datafusion-dist --features ai`. The first durable writer wins. Covers immutable artifacts, `df.ai_error` routing and restart from partial checkpoints.                                                     | Run `tests datafusion-dist --all-features` for the combined feature build.                                                                                                                      |
 | dist-worker     | `lint datafusion-dist`, `tests datafusion-dist` and `python3 -m unittest discover -s datafusion/dist/python -v`. Covers stateless and persistent workers, Ray lease recovery, job-wide limits, manifest reads, stage chaining and the offline SDK.         | [Run the Parquet worker protocol](#distributed-parquet-worker).                                                                                                                                 |
@@ -297,13 +297,29 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features http -
 cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm parquet_sql_embeds_text
 ```
 
+## AI multimodal embedding and reranking
+
+`embed(text, media, model, options_json)` accepts the same media references and list types as `vlm()`. A row can supply text, media, or both. A row with two NULL inputs yields NULL. The three-argument `embed(text, model, options_json)` retains the text-only HTTP body.
+
+`rerank(query, candidate, model, options_json)` returns a nullable `Float32` score. The candidate is text by default. A `df.media_ref` or a list of those references is a media document. Set `"candidate_type":"media"` to resolve string candidates or lists of strings as URIs. A NULL query or candidate yields NULL without resolving media or submitting inference. With `"on_error":"envelope"`, `df.ai_error` wraps the nullable value and carries per-row diagnostics.
+
+The executor processes `rerank()` and media-enabled `embed()` one input `RecordBatch` at a time. It runs requests concurrently within each batch up to `inflight_limit` and processes successive batches in sequence. Rerank groups documents by query within the current batch and caps each request by both the configured and provider batch limits. Small upstream batches can therefore yield lower concurrency than `llm()` and `vlm()`.
+
+The HTTP backend restores document order from response indices. It sends at most one image per input for embedding and reranking. Custom providers receive resolved media lists in input order.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features http -E 'test(multimodal) + test(rerank) + test(embeddings_send_dimensions)'
+cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm multimodal
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai --lib ai::tests
+```
+
 ## AI vision with multiple images
 
 `vlm()` accepts a string URI, a `df.media_ref` v1 value, or a `List`, `LargeList`, or `FixedSizeList` with either element type. The HTTP backend sends text first and then images in list order.
 
 Set `max_media_items` to cap images per row (default 16, maximum 64), `max_row_media_bytes` to cap total image bytes per row (default 32 MiB, maximum 128 MiB), and `max_media_bytes` to cap bytes per image (default 8 MiB, maximum 32 MiB). The resolver receives the smaller of the per-image cap and the row's remaining budget. A budget failure stops reads for that row.
 
-A NULL prompt or NULL list skips resolution and inference. With `on_error: "envelope"`, all four envelope fields are NULL. Empty lists, NULL elements, invalid URIs, and budget violations are permanent row errors handled by `on_error`.
+A NULL prompt or NULL media value skips resolution and inference. With `on_error: "envelope"`, all four envelope fields are NULL. Empty lists, NULL elements, invalid URIs, and budget violations are permanent row errors handled by `on_error`.
 
 Custom `LlmBackend` implementations receive one `LlmRequest::media` slot per prompt. Each vision slot is now `Some(Vec<ResolvedMedia>)` in input order, with one image for a scalar reference. Text-only prompts still use `None`.
 
@@ -315,17 +331,45 @@ cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http -
 
 ## AI vision image downsampling
 
-Set `image_max_edge` to an integer between 16 and 8192 in `vlm()` options to preprocess each image on the worker after resolution. The worker validates PNG chunks and bounds the declared pixel count by both `max_media_bytes` and 64 Mi pixels. Supported PNGs have 8-bit gray, gray-alpha, RGB, or RGBA samples. The decoded pixel bytes also count against `max_media_bytes`, and inflation is limited to the declared scanline length including filter bytes.
+Set `image_max_edge` to an integer between 16 and 8192 to preprocess images after resolution in `vlm()`, media-enabled `embed()`, and media-candidate `rerank()`. `image_output_format` accepts `preserve` (the default), `jpeg`, or `png`. `image_jpeg_quality` accepts integers from 1 to 100 and defaults to 85 for re-encoded JPEGs. Both options require `image_max_edge`. Setting JPEG quality with `image_output_format: "png"` is a planning error.
 
-Supported PNGs at or below the edge limit retain their original bytes. Larger PNGs use an integer area average with alpha-weighted color, round the scaled dimensions to the nearest pixel with a minimum of 1, and encode the resized default image as `image/png` with zlib level 6. The encoded image omits ancillary metadata.
+| Input                                       | `image_output_format` | Long edge at or below the limit | Long edge above the limit      |
+| ------------------------------------------- | --------------------- | ------------------------------- | ------------------------------ |
+| PNG                                         | `preserve` or `png`   | Original bytes                  | Resize to PNG                  |
+| PNG                                         | `jpeg`                | Transcode to JPEG               | Resize to JPEG                 |
+| JPEG                                        | `preserve` or `jpeg`  | Original bytes                  | Resize to JPEG                 |
+| JPEG                                        | `png`                 | Transcode to PNG                | Resize to PNG                  |
+| Interlaced PNG, WebP, GIF, unsupported JPEG | Any                   | Follow `image_resize_fallback`  | Follow `image_resize_fallback` |
 
-JPEG, WebP, GIF, and interlaced 8-bit PNG images that pass header validation follow `image_resize_fallback`. The default `passthrough` sends the original bytes and preserves any supplied MIME type. When MIME is absent the worker uses the detected type. Set `image_resize_fallback` to `error` to treat these images as non-retryable media errors. Invalid images, unsupported PNG sample types, and images that exceed the limits also follow `on_error` as non-retryable media errors. `image_resize_fallback` requires `image_max_edge`.
+The worker validates supported images and derives MIME from their bytes. Resizing uses an integer area average and rounds the scaled dimensions to the nearest pixel with a minimum of 1. PNG output uses zlib level 6. JPEG output uses baseline coding and preserves grayscale sources. To encode alpha or `tRNS` as JPEG, the worker composites each color channel on white with `round((color * alpha + 255 * (255 - alpha)) / 255)`. Resized or transcoded output omits ancillary metadata, including EXIF and ICC. The per-image and per-row byte limits apply to both the resolved input and the bytes sent for inference.
+
+The worker checks JPEG dimensions before reading decoder metadata, then checks the decoder's dimensions and pixel count against the frame and `min(64 Mi pixels, max_media_bytes)` before decoding. Supported PNGs use 8-bit gray, gray-alpha, RGB, or RGBA samples. PNG inflation is limited to the declared scanlines, and decoded PNG pixel bytes must also fit `max_media_bytes`. The JPEG decoder's output length is limited to the verified size of one byte per grayscale pixel or three bytes per RGB pixel, at most 24 MiB with the default limit. The decoder runs at full resolution. Its working memory also includes padded sample planes and queued coefficient rows. Budget up to 192 bytes per padded 8×8 component block for those buffers in a sequential JPEG, plus up to 128 more bytes per block for retained coefficients in a progressive JPEG. Row scratch, decoder thread stacks, compressed input and metadata are additional.
+
+JPEGs truncated without an end-of-image marker and supported JPEGs with more than 128 scans are rejected before decoding. When the marker is present but the entropy-coded scan ends early, the decoder can produce a padded image of the declared dimensions. Media integrity relies on the `df.media_ref` length check and the ETag check when an ETag is supplied.
+
+Interlaced 8-bit PNG, WebP, GIF, and unsupported JPEG modes such as CMYK/YCCK, 12-bit, lossless, and arithmetic coding follow `image_resize_fallback` after header validation. The default `passthrough` sends the original bytes and preserves any supplied MIME type. When MIME is absent, the worker uses the detected type. The `error` mode emits a non-retryable media error. Malformed images, invalid dimensions, unsupported PNG sample types, and image preprocessing failures are also non-retryable media errors handled by `on_error`. `image_resize_fallback` requires `image_max_edge`.
 
 ```bash
 cargo test --locked --profile ci -p datafusion-ai --lib llm::image::tests
 cargo nextest run --locked --cargo-profile ci -p datafusion-ai --test runtime vision_resize_isolates_mixed_formats_and_honors_fallback
 cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm vision_validates_image_resize_options_at_planning
 cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm parquet_sql_vision_downsamples_images_and_retries_schema_rows
+cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm sql_vision_transcodes_png_to_jpeg_over_http
+cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm parquet_sql_transcodes_images_for_embed_rerank_and_vlm
+```
+
+## AI media references from MP4
+
+`mp4_keyframe_refs(uri, mp4_bytes[, max_frames])` reads a complete `moov` box from a binary value and returns a list of `df.media_ref` v1 elements without opening the URI. The bytes can be the whole MP4 or a head or tail range that contains `moov`. The byte offsets refer to the original object. Each element carries the supplied URI, the sample's offset and length, MIME, and a NULL ETag. NULL URI or bytes produce a NULL list. A missing video track or an empty sync set produces an empty list. Invalid arguments and malformed metadata fail execution.
+
+The function uses the first video track and its `stsd`, `stsc`, `stsz`, `stco` or `co64`, and optional `stss` tables. With no `stss`, every sample is eligible. `max_frames` accepts an integer from 1 to 1024 and defaults to 16. From `n` eligible samples, it selects `k = min(n, max_frames)` at indices `floor(i * n / k)` for `i` from 0 to `k - 1`, in sample order. The parser bounds box counts, nesting, and the number of samples. Compact `stz2` sample sizes produce an execution error. Samples stored in `moof` fragments are outside this function's scope.
+
+MIME comes from the first sample description. `mjpg`, `jpeg`, and `MJPG` map to `image/jpeg`. Self-contained JPEG samples can go directly to `vlm()`. `avc1` and `avc3` map to `video/h264`, and `hvc1` and `hev1` map to `video/hevc`. Those ranges contain AVCC or HVCC length-prefixed NAL units and require a downstream video decoder. Passing them directly to `vlm()` produces a non-retryable media error. Other codecs map to `application/octet-stream`.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai -E 'test(mp4::tests)'
+cargo nextest run --locked --cargo-profile ci -p datafusion --features ai-http --test llm mp4_keyframe_refs_returns_media_ranges_and_plans_as_vision_input
+cargo nextest run --locked --cargo-profile ci -p datafusion --no-default-features --features ai-http --test llm rerank_rejects_h264_media_before_resolving
 ```
 
 ## Evidence

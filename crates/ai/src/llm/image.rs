@@ -6,10 +6,13 @@ use std::borrow::Cow;
 use std::io::{Read, Take, Write};
 
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
+use datafusion_common_runtime::SpawnedTask;
 use flate2::{Compression, bufread::ZlibDecoder, write::ZlibEncoder};
 
-use super::options::ImageResizeFallback;
+use super::options::{ImageOutputFormat, ImageResizeFallback, LlmOptions};
 use crate::ResolvedMedia;
+
+mod jpeg;
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const PNG_MIME: &str = "image/png";
@@ -17,35 +20,110 @@ const MAX_PIXELS: u64 = 64 << 20;
 
 #[derive(Debug)]
 enum ImageDecision<'a> {
-    Resize(Png<'a>),
+    Png(Png<'a>),
+    Jpeg(Raster),
     Passthrough {
         mime: &'static str,
         format: &'static str,
     },
 }
 
-pub(super) fn prepare(
+pub(super) async fn prepare(
+    mut media: ResolvedMedia,
+    max_edge: u32,
+    options: &LlmOptions,
+) -> Result<ResolvedMedia> {
+    let max_media_bytes = options.media_byte_limit();
+    let fallback = options.image_resize_fallback;
+    let output = options.image_output_format;
+    let quality = options.image_jpeg_quality();
+    SpawnedTask::spawn_blocking(move || {
+        prepare_image(
+            &mut media,
+            max_edge,
+            max_media_bytes,
+            fallback,
+            output,
+            quality,
+        )?;
+        Ok(media)
+    })
+    .await
+    .map_err(|_| exec_datafusion_err!("image processing task failed"))?
+}
+
+fn prepare_image(
     media: &mut ResolvedMedia,
     max_edge: u32,
     max_media_bytes: u64,
     fallback: ImageResizeFallback,
+    output: ImageOutputFormat,
+    quality: u8,
 ) -> Result<()> {
-    let mime = match inspect(&media.bytes, max_media_bytes)? {
-        ImageDecision::Resize(png) => {
-            if let Some(bytes) = png.resize(max_edge as usize)? {
-                media.bytes = bytes.into();
-                media.mime = Some(PNG_MIME.into());
-                return Ok(());
+    let max_edge = max_edge as usize;
+    let (mime, encoded) = match inspect(&media.bytes, max_media_bytes)? {
+        ImageDecision::Png(png) => {
+            let target = png.raster.downsample(max_edge);
+            let mut rows = png.rows();
+            if output != ImageOutputFormat::Jpeg && target == png.raster {
+                for _ in 0..png.raster.height {
+                    rows.read(false)?;
+                }
+                rows.finish()?;
+                (PNG_MIME, None)
+            } else {
+                transcode(
+                    png.raster,
+                    target,
+                    Scanlines::Png(rows),
+                    png.transparency,
+                    output == ImageOutputFormat::Jpeg,
+                    quality,
+                )?
             }
-            PNG_MIME
+        }
+        ImageDecision::Jpeg(source) => {
+            let Some(pixels) = jpeg::decode(&media.bytes, source, max_media_bytes)?
+            else {
+                return passthrough(media, jpeg::MIME, "JPEG", fallback);
+            };
+            let target = source.downsample(max_edge);
+            if output != ImageOutputFormat::Png && target == source {
+                (jpeg::MIME, None)
+            } else {
+                let rows = Scanlines::Decoded(
+                    pixels.chunks_exact(source.width * source.color.channels()),
+                );
+                transcode(
+                    source,
+                    target,
+                    rows,
+                    None,
+                    output != ImageOutputFormat::Png,
+                    quality,
+                )?
+            }
         }
         ImageDecision::Passthrough { mime, format } => {
-            if fallback == ImageResizeFallback::Error {
-                return exec_err!("image resize is unsupported for {format}");
-            }
-            mime
+            return passthrough(media, mime, format, fallback);
         }
     };
+    if let Some(bytes) = encoded {
+        media.bytes = bytes.into();
+    }
+    media.mime = Some(mime.into());
+    Ok(())
+}
+
+fn passthrough(
+    media: &mut ResolvedMedia,
+    mime: &str,
+    format: &str,
+    fallback: ImageResizeFallback,
+) -> Result<()> {
+    if fallback == ImageResizeFallback::Error {
+        return exec_err!("image resize is unsupported for {format}");
+    }
     media.mime.get_or_insert_with(|| mime.into());
     Ok(())
 }
@@ -62,18 +140,34 @@ fn inspect(bytes: &[u8], max_media_bytes: u64) -> Result<ImageDecision<'_>> {
                 format: "interlaced PNG",
             }
         } else {
-            ImageDecision::Resize(png)
+            ImageDecision::Png(png)
         });
     }
-    let (format, mime, dimensions) = if bytes.starts_with(b"\xff\xd8\xff") {
-        ("JPEG", "image/jpeg", jpeg_dimensions(bytes))
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        ("GIF", "image/gif", gif_dimensions(bytes))
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        ("WebP", "image/webp", webp_dimensions(bytes))
-    } else {
-        return exec_err!("unknown image format");
-    };
+    if bytes.starts_with(b"\xff\xd8") {
+        let header = jpeg::jpeg_dimensions(bytes)
+            .ok_or_else(|| exec_datafusion_err!("invalid JPEG header or markers"))?;
+        checked_pixels(header.width, header.height, max_media_bytes)?;
+        return Ok(if let Some(color) = header.color {
+            ImageDecision::Jpeg(Raster {
+                width: header.width as usize,
+                height: header.height as usize,
+                color,
+            })
+        } else {
+            ImageDecision::Passthrough {
+                mime: jpeg::MIME,
+                format: "JPEG",
+            }
+        });
+    }
+    let (format, mime, dimensions) =
+        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            ("GIF", "image/gif", gif_dimensions(bytes))
+        } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+            ("WebP", "image/webp", webp_dimensions(bytes))
+        } else {
+            return exec_err!("unknown image format");
+        };
     let (width, height) =
         dimensions.ok_or_else(|| exec_datafusion_err!("invalid {format} header"))?;
     checked_pixels(width, height, max_media_bytes)?;
@@ -89,49 +183,6 @@ fn checked_pixels(width: u32, height: u32, max_media_bytes: u64) -> Result<u64> 
         return exec_err!("image dimensions must declare between 1 and {limit} pixels");
     }
     Ok(pixels)
-}
-
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    let mut segments = bytes.strip_prefix(b"\xff\xd8")?;
-    let mut dimensions = None;
-    while let Some(rest) = segments.strip_prefix(b"\xff") {
-        let start = rest.iter().position(|&byte| byte != 0xff)?;
-        let (&marker, rest) = rest[start..].split_first()?;
-        if marker == 0x01 {
-            segments = rest;
-            continue;
-        }
-        if matches!(marker, 0x00 | 0xd0..=0xd9) {
-            return None;
-        }
-        let length = usize::from(u16::from_be_bytes(*rest.first_chunk::<2>()?));
-        let header = rest.get(2..length)?;
-        segments = &rest[length..];
-        match marker {
-            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
-                let [_, h1, h2, w1, w2, components, entries @ ..] = header else {
-                    return None;
-                };
-                if *components == 0 || entries.len() != usize::from(*components) * 3 {
-                    return None;
-                }
-                dimensions = Some((
-                    u32::from(u16::from_be_bytes([*w1, *w2])),
-                    u32::from(u16::from_be_bytes([*h1, *h2])),
-                ));
-            }
-            0xda => {
-                let (&components, rest) = header.split_first()?;
-                return (components != 0
-                    && rest.len() == usize::from(components) * 2 + 3
-                    && segments.windows(2).rev().any(|pair| pair == b"\xff\xd9"))
-                .then_some(dimensions)
-                .flatten();
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 fn gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -218,9 +269,7 @@ impl PngColor {
 
 #[derive(Debug)]
 struct Png<'a> {
-    width: usize,
-    height: usize,
-    color: PngColor,
+    raster: Raster,
     interlaced: bool,
     inflated_len: u64,
     transparency: Option<[u8; 3]>,
@@ -286,9 +335,11 @@ impl<'a> Png<'a> {
                 }
                 b"IEND" if data.is_empty() && rest.is_empty() && idat.len() >= 8 => {
                     return Ok(Self {
-                        width: width as usize,
-                        height: height as usize,
-                        color,
+                        raster: Raster {
+                            width: width as usize,
+                            height: height as usize,
+                            color,
+                        },
                         interlaced: interlace == 1,
                         inflated_len,
                         transparency,
@@ -326,8 +377,8 @@ impl<'a> Png<'a> {
     }
 
     fn rows(&self) -> PngRows<'_> {
-        let channels = self.color.channels();
-        let stride = self.width * channels + 1;
+        let channels = self.raster.color.channels();
+        let stride = self.raster.width * channels + 1;
         PngRows {
             decoder: ZlibDecoder::new(self.idat.as_ref()).take(self.inflated_len),
             current: vec![0; stride],
@@ -335,113 +386,181 @@ impl<'a> Png<'a> {
             channels,
         }
     }
+}
 
-    fn resize(self, max_edge: usize) -> Result<Option<Vec<u8>>> {
-        let mut rows = self.rows();
-        let long_edge = self.width.max(self.height);
-        if long_edge <= max_edge {
-            for _ in 0..self.height {
-                rows.read(false)?;
-            }
-            rows.finish()?;
-            return Ok(None);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Raster {
+    width: usize,
+    height: usize,
+    color: PngColor,
+}
+
+impl Raster {
+    fn downsample(self, max_edge: usize) -> Self {
+        let long_edge = self.width.max(self.height) as u64;
+        if long_edge <= max_edge as u64 {
+            return self;
         }
-
         let scale = |edge: usize| {
-            let long_edge = long_edge as u64;
             ((edge as u64 * max_edge as u64 + long_edge / 2) / long_edge).max(1) as usize
         };
-        let (width, height) = (scale(self.width), scale(self.height));
-        let output = self.resample(&mut rows, width, height)?;
-        rows.finish()?;
-        Ok(Some(output))
-    }
-
-    fn resample(
-        &self,
-        rows: &mut PngRows<'_>,
-        width: usize,
-        height: usize,
-    ) -> Result<Vec<u8>> {
-        let output_color = if self.transparency.is_some() {
-            self.color.with_alpha()
-        } else {
-            self.color
-        };
-        let color_channels = self.color.color_channels();
-        let channels = self.color.channels();
-        let output_channels = output_color.channels();
-        let mut png = PNG_SIGNATURE.to_vec();
-        let mut header = [0; 13];
-        header[..4].copy_from_slice(&(width as u32).to_be_bytes());
-        header[4..8].copy_from_slice(&(height as u32).to_be_bytes());
-        header[8] = 8;
-        header[9] = output_color as u8;
-        append_png_chunk(&mut png, b"IHDR", &header);
-
-        // Write the compressed payload into the output buffer and fill its length afterwards.
-        let idat_start = png.len();
-        png.extend_from_slice(b"\0\0\0\0IDAT");
-        let mut encoder = ZlibEncoder::new(png, Compression::new(6));
-        let edges: Vec<_> = (0..=width)
-            .map(|x| scale_floor(x, self.width, width) * channels)
-            .collect();
-        let mut sums = vec![[0u64; 4]; width];
-        let mut row = vec![0; width * output_channels + 1];
-        let mut top = 0;
-
-        for y in 0..height {
-            let bottom = scale_floor(y + 1, self.height, height);
-            sums.fill([0; 4]);
-            for _ in top..bottom {
-                let src = rows.read(true)?;
-                for (sum, bounds) in sums.iter_mut().zip(edges.windows(2)) {
-                    for pixel in src[bounds[0]..bounds[1]].chunks_exact(channels) {
-                        let alpha = if self.color.has_alpha() {
-                            pixel[color_channels]
-                        } else if self
-                            .transparency
-                            .is_some_and(|key| pixel == &key[..color_channels])
-                        {
-                            0
-                        } else {
-                            255
-                        };
-                        let alpha = u64::from(alpha);
-                        for (sum, value) in sum.iter_mut().take(color_channels).zip(pixel)
-                        {
-                            *sum += u64::from(*value) * alpha;
-                        }
-                        sum[3] += alpha;
-                    }
-                }
-            }
-            for ((sum, bounds), pixel) in sums
-                .iter()
-                .zip(edges.windows(2))
-                .zip(row[1..].chunks_exact_mut(output_channels))
-            {
-                let count =
-                    ((bottom - top) * ((bounds[1] - bounds[0]) / channels)) as u64;
-                for (value, sum_value) in pixel.iter_mut().take(color_channels).zip(sum) {
-                    *value = rounded_average(*sum_value, sum[3].max(1));
-                }
-                if output_color.has_alpha() {
-                    pixel[color_channels] = rounded_average(sum[3], count);
-                }
-            }
-            encoder.write_all(&row)?;
-            top = bottom;
+        Self {
+            width: scale(self.width),
+            height: scale(self.height),
+            color: self.color,
         }
-        let mut png = encoder.finish()?;
-        let length = u32::try_from(png.len() - idat_start - 8)
-            .map_err(|_| exec_datafusion_err!("encoded PNG IDAT size overflow"))?;
-        png[idat_start..idat_start + 4].copy_from_slice(&length.to_be_bytes());
-        let crc = crc32(&png[idat_start + 4..]);
-        png.extend_from_slice(&crc.to_be_bytes());
-        append_png_chunk(&mut png, b"IEND", &[]);
-        Ok(png)
     }
+}
+
+enum Scanlines<'a> {
+    Png(PngRows<'a>),
+    Decoded(std::slice::ChunksExact<'a, u8>),
+}
+
+impl Scanlines<'_> {
+    fn read(&mut self) -> Result<&[u8]> {
+        match self {
+            Self::Png(rows) => rows.read(true),
+            Self::Decoded(rows) => rows
+                .next()
+                .ok_or_else(|| exec_datafusion_err!("invalid JPEG scanline count")),
+        }
+    }
+
+    fn finish(self) -> Result<()> {
+        match self {
+            Self::Png(rows) => rows.finish(),
+            Self::Decoded(_) => Ok(()),
+        }
+    }
+}
+
+fn transcode(
+    source: Raster,
+    mut output: Raster,
+    rows: Scanlines<'_>,
+    transparency: Option<[u8; 3]>,
+    to_jpeg: bool,
+    quality: u8,
+) -> Result<(&'static str, Option<Vec<u8>>)> {
+    if to_jpeg {
+        output.color = if source.color.color_channels() == 1 {
+            PngColor::Gray
+        } else {
+            PngColor::Rgb
+        };
+        let mut pixels =
+            Vec::with_capacity(output.width * output.height * output.color.channels());
+        resample_rows(source, output, rows, transparency, |row| {
+            pixels.extend_from_slice(row);
+            Ok(())
+        })?;
+        return Ok((jpeg::MIME, Some(jpeg::encode(output, &pixels, quality)?)));
+    }
+    if transparency.is_some() {
+        output.color = source.color.with_alpha();
+    }
+    Ok((
+        PNG_MIME,
+        Some(encode_png(source, output, rows, transparency)?),
+    ))
+}
+
+fn encode_png(
+    source: Raster,
+    output: Raster,
+    rows: Scanlines<'_>,
+    transparency: Option<[u8; 3]>,
+) -> Result<Vec<u8>> {
+    let mut png = PNG_SIGNATURE.to_vec();
+    let mut header = [0; 13];
+    header[..4].copy_from_slice(&(output.width as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&(output.height as u32).to_be_bytes());
+    header[8] = 8;
+    header[9] = output.color as u8;
+    append_png_chunk(&mut png, b"IHDR", &header);
+
+    // Write the compressed payload into the output buffer and fill its length afterwards.
+    let idat_start = png.len();
+    png.extend_from_slice(b"\0\0\0\0IDAT");
+    let mut encoder = ZlibEncoder::new(png, Compression::new(6));
+    resample_rows(source, output, rows, transparency, |row| {
+        encoder.write_all(&[0])?;
+        encoder.write_all(row)?;
+        Ok(())
+    })?;
+    let mut png = encoder.finish()?;
+    let length = u32::try_from(png.len() - idat_start - 8)
+        .map_err(|_| exec_datafusion_err!("encoded PNG IDAT size overflow"))?;
+    png[idat_start..idat_start + 4].copy_from_slice(&length.to_be_bytes());
+    let crc = crc32(&png[idat_start + 4..]);
+    png.extend_from_slice(&crc.to_be_bytes());
+    append_png_chunk(&mut png, b"IEND", &[]);
+    Ok(png)
+}
+
+fn resample_rows(
+    source: Raster,
+    output: Raster,
+    mut rows: Scanlines<'_>,
+    transparency: Option<[u8; 3]>,
+    mut write_row: impl FnMut(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let color_channels = source.color.color_channels();
+    let channels = source.color.channels();
+    let output_channels = output.color.channels();
+    let edges: Vec<_> = (0..=output.width)
+        .map(|x| scale_floor(x, source.width, output.width) * channels)
+        .collect();
+    let mut sums = vec![[0u64; 4]; output.width];
+    let mut row = vec![0; output.width * output_channels];
+    let mut top = 0;
+    for y in 0..output.height {
+        let bottom = scale_floor(y + 1, source.height, output.height);
+        sums.fill([0; 4]);
+        for _ in top..bottom {
+            let src = rows.read()?;
+            for (sum, bounds) in sums.iter_mut().zip(edges.windows(2)) {
+                for pixel in src[bounds[0]..bounds[1]].chunks_exact(channels) {
+                    let alpha = if source.color.has_alpha() {
+                        pixel[color_channels]
+                    } else if transparency
+                        .is_some_and(|key| pixel == &key[..color_channels])
+                    {
+                        0
+                    } else {
+                        255
+                    };
+                    let alpha = u64::from(alpha);
+                    for (sum, value) in sum.iter_mut().take(color_channels).zip(pixel) {
+                        *sum += u64::from(*value) * alpha;
+                    }
+                    sum[3] += alpha;
+                }
+            }
+        }
+        for ((sum, bounds), pixel) in sums
+            .iter()
+            .zip(edges.windows(2))
+            .zip(row.chunks_exact_mut(output_channels))
+        {
+            let count = ((bottom - top) * ((bounds[1] - bounds[0]) / channels)) as u64;
+            // Use one rounding for the area average and the white background composite.
+            let (weight, white) = if output.color.has_alpha() {
+                pixel[color_channels] = rounded_average(sum[3], count);
+                (sum[3].max(1), 0)
+            } else {
+                let opaque = count * 255;
+                (opaque, (opaque - sum[3]) * 255)
+            };
+            for (value, sum_value) in pixel.iter_mut().take(color_channels).zip(sum) {
+                *value = rounded_average(*sum_value + white, weight);
+            }
+        }
+        write_row(&row)?;
+        top = bottom;
+    }
+    rows.finish()
 }
 
 fn scale_floor(edge: usize, source: usize, target: usize) -> usize {

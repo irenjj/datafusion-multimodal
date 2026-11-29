@@ -17,12 +17,15 @@ use serde_json::{Map, Value, json};
 use super::options::is_sensitive_key;
 use super::schema::{openai_response_format, schema_system_message};
 use super::{
-    CancellationToken, LlmBackend, LlmBackendError, LlmEmbeddingResponse, LlmRequest,
-    LlmResponse, LlmUsage, OnError, SchemaMode, TaskKind,
+    CancellationToken, LlmBackend, LlmBackendError, LlmBatchResponse,
+    LlmEmbeddingResponse, LlmMultimodalEmbedRequest, LlmRequest, LlmRerankDocument,
+    LlmRerankRequest, LlmResponse, LlmUsage, OnError, SchemaMode, TaskKind,
 };
+use crate::ResolvedMedia;
 use crate::sanitize::{sanitized_detail, single_line};
 
 const MAX_EMBEDDING_BATCH: usize = 32;
+const MAX_RERANK_BATCH: usize = 32;
 
 /// Runtime configuration for an OpenAI-compatible HTTP endpoint.
 pub struct OpenAiHttpConfig {
@@ -43,10 +46,10 @@ impl fmt::Debug for OpenAiHttpConfig {
     }
 }
 
-/// A backend for OpenAI-compatible chat completions and text embeddings.
+/// A backend for OpenAI-compatible completions, embeddings, and reranking.
 ///
 /// Register it in the [`LlmProviderRegistry`](super::LlmProviderRegistry) and select
-/// that provider in the options for `llm()`, `vlm()`, or `embed()`.
+/// that provider in the options for `llm()`, `vlm()`, `embed()`, or `rerank()`.
 pub struct OpenAiHttpBackend {
     transport: Transport,
 }
@@ -91,10 +94,10 @@ impl LlmBackend for OpenAiHttpBackend {
     }
 
     fn max_batch_size_for(&self, kind: TaskKind) -> Option<usize> {
-        if kind == TaskKind::Embed {
-            Some(MAX_EMBEDDING_BATCH)
-        } else {
-            self.max_batch_size()
+        match kind {
+            TaskKind::Embed => Some(MAX_EMBEDDING_BATCH),
+            TaskKind::Rerank => Some(MAX_RERANK_BATCH),
+            _ => self.max_batch_size(),
         }
     }
 
@@ -158,6 +161,180 @@ impl LlmBackend for OpenAiHttpBackend {
             .await?;
         response.into_response(count, dimension)
     }
+
+    async fn embed_multimodal(
+        &self,
+        request: LlmMultimodalEmbedRequest,
+        cancel: CancellationToken,
+    ) -> std::result::Result<LlmBatchResponse<Vec<f32>>, LlmBackendError> {
+        if cancel.is_cancelled() {
+            return Err(LlmBackendError::Cancelled);
+        }
+        if !(1..=MAX_EMBEDDING_BATCH).contains(&request.inputs.len()) {
+            return Err(permanent(
+                None,
+                "embeddings require between 1 and 32 inputs per request",
+            ));
+        }
+        let dimension = request.options.embedding_dimension().map_err(|error| {
+            LlmBackendError::SchemaMismatch {
+                message: error.to_string(),
+            }
+        })? as usize;
+        let use_objects = request.inputs.iter().any(|input| !input.media.is_empty());
+        let (inputs, submitted) =
+            HttpRows::prepare(request.inputs.into_iter().map(|input| {
+                let image = single_image(&input.media)?;
+                if input.text.is_none() && image.is_none() {
+                    return Err(permanent(
+                        None,
+                        "embedding input requires text or an image",
+                    ));
+                }
+                if !use_objects {
+                    return Ok(json!(input.text));
+                }
+                let mut object = Map::new();
+                if let Some(text) = input.text {
+                    object.insert("text".into(), Value::String(text));
+                }
+                if let Some(image) = image {
+                    object.insert("image".into(), Value::String(image_data_uri(image)));
+                }
+                Ok(Value::Object(object))
+            }));
+        let count = inputs.len();
+        if count == 0 {
+            return Ok(submitted.merge(Vec::new(), None));
+        }
+        let mut body = json!({"model": request.model});
+        body["input"] = Value::Array(inputs);
+        if request.options.send_dimensions == Some(true) {
+            body["dimensions"] = json!(dimension);
+        }
+        let response: EmbeddingResponse = self
+            .transport
+            .post_json(&["embeddings"], &body, &cancel)
+            .await?;
+        let response = response.reorder()?;
+        if response.outputs.len() != count {
+            return Err(LlmBackendError::SchemaMismatch {
+                message: format!(
+                    "backend returned {} embeddings for {count} inputs",
+                    response.outputs.len()
+                ),
+            });
+        }
+        let outputs = response.outputs.into_iter().map(|embedding| {
+            if embedding.len() == dimension {
+                Ok(embedding)
+            } else {
+                Err(LlmBackendError::SchemaMismatch {
+                    message: format!("backend returned an embedding of dimension {}, expected {dimension}", embedding.len()),
+                })
+            }
+        }).collect();
+        Ok(submitted.merge(outputs, response.usage))
+    }
+
+    async fn rerank(
+        &self,
+        request: LlmRerankRequest,
+        cancel: CancellationToken,
+    ) -> std::result::Result<LlmBatchResponse<f32>, LlmBackendError> {
+        if cancel.is_cancelled() {
+            return Err(LlmBackendError::Cancelled);
+        }
+        if !(1..=MAX_RERANK_BATCH).contains(&request.documents.len()) {
+            return Err(permanent(
+                None,
+                "rerank requires between 1 and 32 documents per request",
+            ));
+        }
+        let (documents, submitted) =
+            HttpRows::prepare(request.documents.into_iter().map(
+                |document| match document {
+                    LlmRerankDocument::Text(text) => Ok(Value::String(text)),
+                    LlmRerankDocument::Media(images) => {
+                        let image = single_image(&images)?.ok_or_else(|| {
+                            permanent(None, "rerank media document requires an image")
+                        })?;
+                        Ok(json!({"image": image_data_uri(image)}))
+                    }
+                },
+            ));
+        let count = documents.len();
+        if count == 0 {
+            return Ok(submitted.merge(Vec::new(), None));
+        }
+        let mut body = json!({"model": request.model, "query": request.query});
+        body["documents"] = Value::Array(documents);
+        let response: RerankWireResponse = self
+            .transport
+            .post_json(&["rerank"], &body, &cancel)
+            .await
+            .map_err(|error| match error {
+                LlmBackendError::InvalidResponse { message, .. } => {
+                    LlmBackendError::SchemaMismatch { message }
+                }
+                other => other,
+            })?;
+        let response = response.into_response(count)?;
+        Ok(submitted.merge(response.outputs, response.usage))
+    }
+}
+
+struct HttpRows(Vec<std::result::Result<(), LlmBackendError>>);
+
+impl HttpRows {
+    fn prepare(
+        values: impl Iterator<Item = std::result::Result<Value, LlmBackendError>>,
+    ) -> (Vec<Value>, Self) {
+        let mut ready = Vec::new();
+        let slots = values
+            .map(|value| value.map(|value| ready.push(value)))
+            .collect();
+        (ready, Self(slots))
+    }
+
+    fn merge<T>(
+        self,
+        outputs: Vec<std::result::Result<T, LlmBackendError>>,
+        usage: Option<LlmUsage>,
+    ) -> LlmBatchResponse<T> {
+        let mut outputs = outputs.into_iter();
+        let rows = self
+            .0
+            .into_iter()
+            .map(|slot| {
+                slot.and_then(|()| {
+                    outputs.next().expect("validated HTTP response length")
+                })
+            })
+            .collect();
+        LlmBatchResponse {
+            outputs: rows,
+            usage,
+        }
+    }
+}
+
+fn single_image(
+    images: &[ResolvedMedia],
+) -> std::result::Result<Option<&ResolvedMedia>, LlmBackendError> {
+    match images {
+        [] => Ok(None),
+        [image] => Ok(Some(image)),
+        _ => Err(permanent(
+            None,
+            "this HTTP backend supports only one image per input",
+        )),
+    }
+}
+
+fn image_data_uri(image: &ResolvedMedia) -> String {
+    let mime = image.mime.as_deref().unwrap_or("application/octet-stream");
+    format!("data:{mime};base64,{}", base64(&image.bytes))
 }
 
 fn build_body(
@@ -216,9 +393,8 @@ fn build_body(
         let mut blocks = Vec::with_capacity(1 + images.len());
         blocks.push(json!({"type": "text", "text": prompt}));
         blocks.extend(images.iter().map(|image| {
-            let mime = image.mime.as_deref().unwrap_or("application/octet-stream");
             json!({"type": "image_url", "image_url": {
-                "url": format!("data:{mime};base64,{}", base64(&image.bytes)),
+                "url": image_data_uri(image),
             }})
         }));
         Value::Array(blocks)
@@ -335,10 +511,16 @@ struct EmbeddingUsage {
 
 impl EmbeddingResponse {
     fn into_response(
-        mut self,
+        self,
         count: usize,
         dimension: usize,
     ) -> std::result::Result<LlmEmbeddingResponse, LlmBackendError> {
+        let response = self.reorder()?;
+        response.validate(count, dimension)?;
+        Ok(response)
+    }
+
+    fn reorder(mut self) -> std::result::Result<LlmEmbeddingResponse, LlmBackendError> {
         self.data.sort_unstable_by_key(|item| item.index);
         let outputs = self
             .data
@@ -355,16 +537,113 @@ impl EmbeddingResponse {
                 Ok(item.embedding)
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let response = LlmEmbeddingResponse {
+        Ok(LlmEmbeddingResponse {
             outputs,
             usage: self.usage.map(|usage| LlmUsage {
                 input_tokens: usage.prompt_tokens,
                 output_tokens: 0,
             }),
-        };
-        response.validate(count, dimension)?;
-        Ok(response)
+        })
     }
+}
+
+#[derive(Deserialize)]
+struct RerankWireResponse {
+    results: Vec<RerankWireResult>,
+    #[serde(default)]
+    usage: Option<RerankWireUsage>,
+    #[serde(default)]
+    meta: Option<RerankWireMeta>,
+}
+
+#[derive(Deserialize)]
+struct RerankWireResult {
+    index: usize,
+    #[serde(default)]
+    relevance_score: Value,
+}
+
+#[derive(Deserialize)]
+struct RerankWireMeta {
+    #[serde(default)]
+    billed_units: Option<RerankWireUsage>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RerankWireUsage {
+    total_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+}
+
+impl RerankWireUsage {
+    fn into_usage(self) -> Option<LlmUsage> {
+        if self.total_tokens.is_none()
+            && self.input_tokens.is_none()
+            && self.output_tokens.is_none()
+        {
+            return None;
+        }
+        let output_tokens = self.output_tokens.unwrap_or_default();
+        let input_tokens = self.input_tokens.unwrap_or_else(|| {
+            self.total_tokens
+                .unwrap_or_default()
+                .saturating_sub(output_tokens)
+        });
+        Some(LlmUsage {
+            input_tokens,
+            output_tokens,
+        })
+    }
+}
+
+impl RerankWireResponse {
+    fn into_response(
+        mut self,
+        count: usize,
+    ) -> std::result::Result<LlmBatchResponse<f32>, LlmBackendError> {
+        if self.results.len() != count {
+            return Err(LlmBackendError::SchemaMismatch {
+                message: format!(
+                    "backend returned {} results for {count} rerank documents",
+                    self.results.len()
+                ),
+            });
+        }
+        self.results.sort_unstable_by_key(|item| item.index);
+        let mut outputs = Vec::with_capacity(count);
+        for (index, item) in self.results.into_iter().enumerate() {
+            if index != item.index {
+                return Err(LlmBackendError::SchemaMismatch {
+                    message:
+                        "rerank response has missing, duplicate or out-of-range indices"
+                            .into(),
+                });
+            }
+            outputs.push(relevance_score(&item.relevance_score));
+        }
+        let usage = self
+            .usage
+            .and_then(RerankWireUsage::into_usage)
+            .or_else(|| self.meta?.billed_units?.into_usage());
+        Ok(LlmBatchResponse { outputs, usage })
+    }
+}
+
+fn relevance_score(value: &Value) -> std::result::Result<f32, LlmBackendError> {
+    if let Some(score) = value.as_f64()
+        && score.is_finite()
+        && score.abs() <= f64::from(f32::MAX)
+    {
+        let rounded = score as f32;
+        if rounded != 0.0 || score == 0.0 {
+            return Ok(rounded);
+        }
+    }
+    Err(LlmBackendError::SchemaMismatch {
+        message: "relevance_score must be a finite number in Float32 range".into(),
+    })
 }
 
 #[derive(Deserialize)]

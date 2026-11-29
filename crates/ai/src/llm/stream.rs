@@ -3,20 +3,21 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, BooleanBuilder, FixedSizeListArray, Float32Array,
-    LargeStringArray, StringArray, StringBuilder, StringViewArray, StructArray,
-    UInt64Array, new_null_array,
+    Array, ArrayRef, AsArray, BooleanBuilder, FixedSizeListArray, FixedSizeListBuilder,
+    Float32Array, Float32Builder, LargeStringArray, StringArray, StringBuilder,
+    StringViewArray, StructArray, UInt64Array, new_null_array,
 };
 use arrow::compute::{interleave, take};
 use arrow::datatypes::{DataType, SchemaRef, UInt64Type};
 use arrow::record_batch::RecordBatch;
-use futures::stream::{FuturesUnordered, Stream, StreamExt, once};
+use futures::stream::{FuturesUnordered, Stream, StreamExt, TryStreamExt, iter, once};
 use tokio::sync::{Semaphore, mpsc};
 use url::Url;
 
@@ -32,10 +33,13 @@ use datafusion_physical_plan::stream::{
 };
 
 use super::backend::RegisteredProvider;
+use super::physical::SecondaryInput;
 use super::schema::ResponseSchema;
 use super::{
-    CancellationToken, LlmBackendError, LlmEmbeddingResponse, LlmOptions, LlmRequest,
-    LlmResponse, LlmUsage, MediaPlan, OnError, SchemaMode, TaskKind,
+    CancellationToken, LlmBackendError, LlmBatchResponse, LlmEmbedInput,
+    LlmEmbeddingResponse, LlmMultimodalEmbedRequest, LlmOptions, LlmRequest,
+    LlmRerankDocument, LlmRerankRequest, LlmResponse, LlmUsage, MediaPlan, OnError,
+    SchemaMode, TaskKind,
 };
 use crate::media::is_transient_media_error;
 use crate::sanitize::sanitized_detail;
@@ -67,7 +71,7 @@ impl Dispatch {
         provider: RegisteredProvider,
         provider_name: String,
     ) -> Result<Self> {
-        let batch_size = options
+        let mut batch_size = options
             .batch_size
             .unwrap_or_else(|| provider.backend.default_batch_size_for(kind));
         if batch_size == 0 {
@@ -76,9 +80,16 @@ impl Dispatch {
         if let Some(max) = provider.backend.max_batch_size_for(kind)
             && batch_size > max
         {
-            return plan_err!(
-                "llm provider accepts at most {max} prompt(s) per request, but batch_size is {batch_size}"
-            );
+            if kind == TaskKind::Rerank {
+                batch_size = max;
+            } else {
+                return plan_err!(
+                    "llm provider accepts at most {max} prompt(s) per request, but batch_size is {batch_size}"
+                );
+            }
+        }
+        if batch_size == 0 {
+            return plan_err!("rerank provider max_batch_size must be at least 1");
         }
         let inflight_limit = options.inflight_limit.unwrap_or(64);
         Ok(Self {
@@ -99,7 +110,7 @@ impl Dispatch {
 
     async fn generate(
         &self,
-        request: &LlmRequest,
+        request: &Request,
         metrics: &LlmMetrics,
         cancel: &CancellationToken,
         schema_retry: bool,
@@ -128,7 +139,7 @@ impl Dispatch {
                 return Err(LlmBackendError::Cancelled);
             }
             if attempt == 0 && !schema_retry {
-                metrics.submitted.add(request.prompts.len());
+                metrics.submitted.add(request.len());
             } else {
                 metrics.retries.add(1);
             }
@@ -170,27 +181,95 @@ impl Dispatch {
 
     async fn attempt(
         &self,
-        request: LlmRequest,
+        request: Request,
         cancel: CancellationToken,
     ) -> std::result::Result<Outputs, LlmBackendError> {
-        let count = request.prompts.len();
+        let count = request.len();
         let backend = &self.provider.backend;
-        if let Some(dimension) = self.dimension {
-            let response = backend.embed(request, cancel).await?;
-            response.validate(count, dimension as usize)?;
-            Ok(Outputs::Embeddings(response))
-        } else {
-            let response = backend.generate(request, cancel).await?;
-            if response.outputs.len() != count {
-                return Err(LlmBackendError::InvalidResponse {
-                    status: None,
-                    message: format!(
-                        "backend returned {} outputs for {count} prompts",
-                        response.outputs.len()
-                    ),
-                });
+        match request {
+            Request::Prompts(request) => {
+                if let Some(dimension) = self.dimension {
+                    let response = backend.embed(request, cancel).await?;
+                    response.validate(count, dimension as usize)?;
+                    Ok(Outputs::Embeddings(response))
+                } else {
+                    let response = backend.generate(request, cancel).await?;
+                    if response.outputs.len() != count {
+                        return Err(LlmBackendError::InvalidResponse {
+                            status: None,
+                            message: format!(
+                                "backend returned {} outputs for {count} prompts",
+                                response.outputs.len()
+                            ),
+                        });
+                    }
+                    Ok(Outputs::Completions(response))
+                }
             }
-            Ok(Outputs::Completions(response))
+            Request::MultimodalEmbeddings(request) => {
+                let mut response = backend.embed_multimodal(request, cancel).await?;
+                validate_count(response.outputs.len(), count, "embeddings")?;
+                let dimension =
+                    self.dimension.expect("embedding dimension was validated") as usize;
+                for output in &mut response.outputs {
+                    if let Ok(vector) = output
+                        && vector.len() != dimension
+                    {
+                        *output = Err(LlmBackendError::SchemaMismatch {
+                            message: format!(
+                                "backend returned an embedding of dimension {}, expected {dimension}",
+                                vector.len()
+                            ),
+                        });
+                    }
+                }
+                Ok(Outputs::MultimodalEmbeddings(response))
+            }
+            Request::Rerank(request) => {
+                let mut response = backend.rerank(request, cancel).await?;
+                validate_count(response.outputs.len(), count, "rerank scores")?;
+                for output in &mut response.outputs {
+                    if let Ok(score) = output
+                        && !score.is_finite()
+                    {
+                        *output = Err(LlmBackendError::SchemaMismatch {
+                            message: "backend returned a non-finite relevance score"
+                                .into(),
+                        });
+                    }
+                }
+                Ok(Outputs::Scores(response))
+            }
+        }
+    }
+}
+
+fn validate_count(
+    actual: usize,
+    expected: usize,
+    kind: &str,
+) -> std::result::Result<(), LlmBackendError> {
+    if actual != expected {
+        return Err(LlmBackendError::SchemaMismatch {
+            message: format!("backend returned {actual} {kind} for {expected} inputs"),
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+enum Request {
+    Prompts(LlmRequest),
+    MultimodalEmbeddings(LlmMultimodalEmbedRequest),
+    Rerank(LlmRerankRequest),
+}
+
+impl Request {
+    fn len(&self) -> usize {
+        match self {
+            Self::Prompts(request) => request.prompts.len(),
+            Self::MultimodalEmbeddings(request) => request.inputs.len(),
+            Self::Rerank(request) => request.documents.len(),
         }
     }
 }
@@ -198,6 +277,8 @@ impl Dispatch {
 enum Outputs {
     Completions(LlmResponse),
     Embeddings(LlmEmbeddingResponse),
+    MultimodalEmbeddings(LlmBatchResponse<Vec<f32>>),
+    Scores(LlmBatchResponse<f32>),
 }
 
 struct DecodedOutputs {
@@ -245,8 +326,62 @@ impl Outputs {
                     row_errors: Vec::new(),
                 })
             }
+            Self::MultimodalEmbeddings(response) => {
+                let DataType::FixedSizeList(item, dimension) = value_type else {
+                    return internal_err!(
+                        "LlmExec expected a fixed-size list for embeddings"
+                    );
+                };
+                let mut builder = FixedSizeListBuilder::with_capacity(
+                    Float32Builder::new(),
+                    *dimension,
+                    response.outputs.len(),
+                )
+                .with_field(Arc::clone(item));
+                let (values, row_errors) = row_values(response, output_rows);
+                for value in values {
+                    if let Some(vector) = value {
+                        builder.values().append_slice(&vector);
+                        builder.append(true);
+                    } else {
+                        builder.values().append_nulls(*dimension as usize);
+                        builder.append(false);
+                    }
+                }
+                Ok(DecodedOutputs {
+                    values: Arc::new(builder.finish()),
+                    row_errors,
+                })
+            }
+            Self::Scores(response) => {
+                let (values, row_errors) = row_values(response, output_rows);
+                Ok(DecodedOutputs {
+                    values: Arc::new(Float32Array::from(values)),
+                    row_errors,
+                })
+            }
         }
     }
+}
+
+type RowErrors = Vec<(usize, LlmBackendError)>;
+
+fn row_values<T>(
+    response: LlmBatchResponse<T>,
+    output_rows: impl Iterator<Item = usize>,
+) -> (Vec<Option<T>>, RowErrors) {
+    let mut errors = Vec::new();
+    let values = output_rows
+        .zip(response.outputs)
+        .map(|(row, result)| match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                errors.push((row, error));
+                None
+            }
+        })
+        .collect();
+    (values, errors)
 }
 
 pub(super) struct LlmMetrics {
@@ -332,7 +467,7 @@ impl LlmStream {
         schema: SchemaRef,
         input: SendableRecordBatchStream,
         prompt: Arc<dyn PhysicalExpr>,
-        media: Option<MediaPlan>,
+        secondary: Option<SecondaryInput>,
         dispatch: Arc<Dispatch>,
         metrics: LlmMetrics,
     ) -> Self {
@@ -340,7 +475,7 @@ impl LlmStream {
         let driver = Driver {
             schema: Arc::clone(&schema),
             prompt,
-            media,
+            secondary,
             dispatch,
             metrics,
             cancel: cancel.clone(),
@@ -393,18 +528,30 @@ impl Drop for LlmStream {
 struct Driver {
     schema: SchemaRef,
     prompt: Arc<dyn PhysicalExpr>,
-    media: Option<MediaPlan>,
+    secondary: Option<SecondaryInput>,
     dispatch: Arc<Dispatch>,
     metrics: LlmMetrics,
     cancel: CancellationToken,
 }
 
 impl Driver {
+    fn media(&self) -> Option<&MediaPlan> {
+        match &self.secondary {
+            Some(SecondaryInput::Media(media)) => Some(media),
+            _ => None,
+        }
+    }
+
     async fn run(
         &self,
         mut input: SendableRecordBatchStream,
         tx: &mpsc::Sender<Result<RecordBatch>>,
     ) -> Result<()> {
+        if self.dispatch.kind == TaskKind::Rerank
+            || (self.dispatch.kind == TaskKind::Embed && self.media().is_some())
+        {
+            return self.run_grouped(input, tx).await;
+        }
         let mut jobs = FuturesUnordered::new();
         let mut current = None;
         let mut eof = false;
@@ -436,6 +583,201 @@ impl Driver {
         Ok(())
     }
 
+    async fn run_grouped(
+        &self,
+        mut input: SendableRecordBatchStream,
+        tx: &mpsc::Sender<Result<RecordBatch>>,
+    ) -> Result<()> {
+        while let Some(rows) = input.next().await.transpose()? {
+            if rows.num_rows() != 0 {
+                let output = self.grouped_batch(&rows).await?;
+                if tx.send(Ok(output)).await.is_err() {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn grouped_batch(&self, rows: &RecordBatch) -> Result<RecordBatch> {
+        let text = self.prompt.evaluate(rows)?.into_array(rows.num_rows())?;
+        if self.dispatch.kind == TaskKind::Rerank
+            && text.logical_null_count() == rows.num_rows()
+        {
+            return self.append_output(
+                rows,
+                new_null_array(self.value_type(), rows.num_rows()),
+                std::iter::empty(),
+            );
+        }
+        let secondary = self
+            .secondary
+            .as_ref()
+            .expect("grouped inference has a second input");
+        let second = secondary
+            .expr()
+            .evaluate(rows)?
+            .into_array(rows.num_rows())?;
+        let inputs = GroupedInputs {
+            text: text.as_ref(),
+            second: second.as_ref(),
+            is_media: matches!(secondary, SecondaryInput::Media(_)),
+        };
+        let jobs = inputs.jobs(self.dispatch.kind, self.dispatch.batch_size)?;
+        if jobs.is_empty() {
+            return self.append_output(
+                rows,
+                new_null_array(self.value_type(), rows.num_rows()),
+                std::iter::empty(),
+            );
+        }
+        let jobs = iter(jobs)
+            .map(|job| self.run_group(&inputs, job))
+            .buffer_unordered(self.dispatch.inflight_limit);
+        tokio::pin!(jobs);
+        // Restore input row order after grouping by query and running jobs concurrently.
+        let mut selection = vec![(0, 0); rows.num_rows()];
+        let mut arrays = vec![new_null_array(self.value_type(), 1)];
+        let mut errors = Vec::new();
+        while let Some((indices, decoded)) = jobs.try_next().await? {
+            for (index, row) in indices.into_iter().enumerate() {
+                selection[row] = (arrays.len(), index);
+            }
+            errors.extend(decoded.row_errors);
+            if !decoded.values.is_empty() {
+                arrays.push(decoded.values);
+            }
+        }
+        let arrays: Vec<_> = arrays.iter().map(AsRef::as_ref).collect();
+        let values = interleave(&arrays, &selection)?;
+        self.append_output(
+            rows,
+            values,
+            errors.iter().map(|(row, error)| (*row, error)),
+        )
+    }
+
+    async fn run_group(
+        &self,
+        inputs: &GroupedInputs<'_>,
+        job: BatchJob,
+    ) -> Result<(Vec<usize>, DecodedOutputs)> {
+        let mut tracking = TrackCancellation {
+            counter: &self.metrics.cancelled_requests,
+            pending: true,
+        };
+        let mut indices = Vec::with_capacity(job.rows.len());
+        let mut entries = Vec::with_capacity(job.rows.len());
+        let mut media_errors = Vec::new();
+        for row in job.rows {
+            let media = if inputs.is_media && has_value(inputs.second, row) {
+                match self.resolve_media(inputs.second, row).await {
+                    Ok(media) => media,
+                    Err(error) => {
+                        if let Err(failure) = self.handle_failure(&error, 1) {
+                            tracking.pending = false;
+                            return Err(failure);
+                        }
+                        media_errors.push((row, error));
+                        continue;
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            let text = match job.query {
+                None => text_at(inputs.text, row)?,
+                Some(_) if !inputs.is_media => text_at(inputs.second, row)?,
+                _ => None,
+            }
+            .map(str::to_owned);
+            indices.push(row);
+            entries.push(LlmEmbedInput { text, media });
+        }
+        if entries.is_empty() {
+            tracking.pending = false;
+            return Ok((
+                indices,
+                DecodedOutputs {
+                    values: new_null_array(self.value_type(), 0),
+                    row_errors: media_errors,
+                },
+            ));
+        }
+
+        let query = job
+            .query
+            .map(|row| text_at(inputs.text, row))
+            .transpose()?
+            .flatten();
+        let request = self.group_request(query, entries);
+        let response = self
+            .dispatch
+            .generate(&request, &self.metrics, &self.cancel, false)
+            .await;
+        let decoded = match response {
+            Ok(response) => {
+                tracking.pending = false;
+                let mut decoded =
+                    self.decode_outputs(response, indices.iter().copied())?;
+                for (_, error) in &decoded.row_errors {
+                    tracking.pending |= matches!(error, LlmBackendError::Cancelled);
+                    self.handle_failure(error, 1)?;
+                }
+                decoded.row_errors.extend(media_errors);
+                decoded
+            }
+            Err(error) => {
+                tracking.pending = matches!(error, LlmBackendError::Cancelled);
+                self.handle_failure(&error, indices.len())?;
+                media_errors.extend(indices.iter().map(|&row| (row, error.clone())));
+                DecodedOutputs {
+                    values: new_null_array(self.value_type(), indices.len()),
+                    row_errors: media_errors,
+                }
+            }
+        };
+        Ok((indices, decoded))
+    }
+
+    fn group_request(&self, query: Option<&str>, entries: Vec<LlmEmbedInput>) -> Request {
+        let model = self.dispatch.model.clone();
+        let options = Arc::clone(&self.dispatch.options);
+        if let Some(query) = query {
+            let documents = entries
+                .into_iter()
+                .map(|entry| match entry.text {
+                    Some(text) => LlmRerankDocument::Text(text),
+                    None => LlmRerankDocument::Media(entry.media),
+                })
+                .collect();
+            Request::Rerank(LlmRerankRequest {
+                model,
+                query: query.to_owned(),
+                documents,
+                options,
+            })
+        } else if entries.iter().all(|entry| entry.media.is_empty()) {
+            let media = vec![None; entries.len()];
+            let prompts = entries
+                .into_iter()
+                .map(|entry| entry.text.expect("text-only input has text"))
+                .collect();
+            Request::Prompts(LlmRequest {
+                model,
+                prompts,
+                media,
+                options,
+            })
+        } else {
+            Request::MultimodalEmbeddings(LlmMultimodalEmbedRequest {
+                model,
+                inputs: entries,
+                options,
+            })
+        }
+    }
+
     async fn read_slice(
         &self,
         input: &mut SendableRecordBatchStream,
@@ -450,8 +792,7 @@ impl Driver {
                 let media = if values.null_count() == rows.num_rows() {
                     None
                 } else {
-                    self.media
-                        .as_ref()
+                    self.media()
                         .map(|media| {
                             media.expr.evaluate(&rows)?.into_array(rows.num_rows())
                         })
@@ -528,12 +869,12 @@ impl Driver {
                     media_errors.iter().map(|(row, error)| (*row, error)),
                 );
             }
-            let request = LlmRequest {
+            let request = Request::Prompts(LlmRequest {
                 model: self.dispatch.model.clone(),
                 prompts,
                 media: resolved_media,
                 options: Arc::clone(&self.dispatch.options),
-            };
+            });
             let response = self
                 .dispatch
                 .generate(&request, &self.metrics, &self.cancel, false)
@@ -613,15 +954,18 @@ impl Driver {
                 })
                 .collect::<Result<Vec<_>>>()?;
             let resolver = self
-                .media
-                .as_ref()
+                .media()
                 .and_then(|media| media.resolver.as_ref())
-                .expect("vision media plan has a resolver");
+                .expect("media plan has a resolver");
             let limit = options.media_byte_limit();
             let row_limit = options.row_media_byte_limit();
             let mut remaining = row_limit;
+            let mut output_remaining = row_limit;
             let mut images = Vec::with_capacity(references.len());
             for media in references {
+                if matches!(media.mime.as_deref(), Some("video/h264" | "video/hevc")) {
+                    return exec_err!("video samples require decoding to images before inference");
+                }
                 let mut resolved =
                     resolver.resolve(&media, Some(limit.min(remaining))).await?;
                 let size = resolved.bytes.len() as u64;
@@ -636,12 +980,14 @@ impl Driver {
                 remaining -= size;
                 resolved.mime = resolved.mime.or(media.mime);
                 if let Some(edge) = options.image_max_edge {
-                    super::image::prepare(
-                        &mut resolved,
-                        edge,
-                        limit,
-                        options.image_resize_fallback,
-                    )?;
+                    resolved = super::image::prepare(resolved, edge, options).await?;
+                    let size = resolved.bytes.len() as u64;
+                    if size > limit {
+                        return exec_err!("preprocessed media exceeds max_bytes {limit}");
+                    }
+                    output_remaining = output_remaining.checked_sub(size).ok_or_else(|| {
+                        exec_datafusion_err!("preprocessed media exceeds max_row_media_bytes {row_limit}")
+                    })?;
                 }
                 images.push(resolved);
             }
@@ -701,6 +1047,8 @@ impl Driver {
         let usage = match &response {
             Outputs::Completions(response) => response.usage,
             Outputs::Embeddings(response) => response.usage,
+            Outputs::MultimodalEmbeddings(response) => response.usage,
+            Outputs::Scores(response) => response.usage,
         };
         if let Some(usage) = usage {
             self.metrics.record_usage(usage)?;
@@ -716,13 +1064,16 @@ impl Driver {
     async fn decode_response(
         &self,
         response: Outputs,
-        request: &LlmRequest,
+        request: &Request,
         indices: Option<&UInt64Array>,
         row_count: usize,
     ) -> Result<DecodedOutputs> {
         let output_rows = (0..row_count)
             .filter(|&row| indices.is_none_or(|indices| indices.is_valid(row)));
         let decoded = self.decode_outputs(response, output_rows)?;
+        let Request::Prompts(request) = request else {
+            return Ok(decoded);
+        };
         let retries = request.options.schema_retries.unwrap_or_default();
         if retries == 0 || decoded.row_errors.is_empty() {
             return Ok(decoded);
@@ -735,12 +1086,12 @@ impl Driver {
         'row: for (row, mut error) in decoded.row_errors {
             // Vision rows with failed media reads were removed before dispatch.
             let index = indices.map_or(row, |indices| indices.value(row) as usize);
-            let retry = LlmRequest {
+            let retry = Request::Prompts(LlmRequest {
                 model: request.model.clone(),
                 prompts: vec![request.prompts[index].clone()],
                 media: vec![request.media[index].clone()],
                 options: Arc::clone(&request.options),
-            };
+            });
             for _ in 0..retries {
                 let response = tokio::select! {
                     biased;
@@ -854,6 +1205,69 @@ impl Driver {
     }
 }
 
+struct GroupedInputs<'a> {
+    text: &'a dyn Array,
+    second: &'a dyn Array,
+    is_media: bool,
+}
+
+struct BatchJob {
+    query: Option<usize>,
+    rows: Vec<usize>,
+}
+
+impl GroupedInputs<'_> {
+    fn jobs(&self, kind: TaskKind, batch_size: usize) -> Result<Vec<BatchJob>> {
+        let groups = if kind == TaskKind::Rerank {
+            let mut positions = HashMap::new();
+            let mut groups: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+            for row in 0..self.text.len() {
+                if has_value(self.second, row)
+                    && let Some(query) = text_at(self.text, row)?
+                {
+                    let index = *positions.entry(query).or_insert_with(|| {
+                        let index = groups.len();
+                        groups.push((Some(row), Vec::new()));
+                        index
+                    });
+                    groups[index].1.push(row);
+                }
+            }
+            groups
+        } else {
+            let rows = (0..self.text.len())
+                .filter(|&row| has_value(self.text, row) || has_value(self.second, row))
+                .collect();
+            vec![(None, rows)]
+        };
+        let mut jobs = Vec::new();
+        for (query, rows) in groups {
+            jobs.extend(rows.chunks(batch_size).map(|rows| BatchJob {
+                query,
+                rows: rows.to_vec(),
+            }));
+        }
+        Ok(jobs)
+    }
+}
+
+fn has_value(values: &dyn Array, row: usize) -> bool {
+    !values.data_type().is_null() && values.is_valid(row)
+}
+
+fn text_at(values: &dyn Array, row: usize) -> Result<Option<&str>> {
+    if !has_value(values, row) {
+        return Ok(None);
+    }
+    let value = match values.data_type() {
+        DataType::Utf8 => values.as_string::<i32>().value(row),
+        DataType::LargeUtf8 => values.as_string::<i64>().value(row),
+        DataType::Utf8View => values.as_string_view().value(row),
+        kind => return internal_err!("LlmExec expected a string input, got {kind}"),
+    };
+    Ok(Some(value))
+}
+
 fn media_ref_at(values: &dyn Array, row: usize) -> Result<MediaRef> {
     if values.is_null(row) {
         return exec_err!("expected a non-NULL media reference");
@@ -907,12 +1321,12 @@ impl PromptBatch {
     fn next_slice(&mut self, batch_size: usize) -> Result<PromptSlice> {
         let start = self.offset;
         let end = start + (self.rows.num_rows() - start).min(batch_size);
-        let list = self
-            .media
-            .as_ref()
-            .filter(|media| media.data_type().is_list());
         let skip_row = |row| {
-            self.values.is_null(row) || list.is_some_and(|media| media.is_null(row))
+            self.values.is_null(row)
+                || self
+                    .media
+                    .as_ref()
+                    .is_some_and(|media| !has_value(media.as_ref(), row))
         };
         let skipped = skip_row(start);
         let end = (start + 1..end)

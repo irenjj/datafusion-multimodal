@@ -15,13 +15,16 @@ mod schema;
 mod stream;
 
 pub use backend::{
-    CancellationToken, LlmBackend, LlmBackendError, LlmEmbeddingResponse,
-    LlmProviderRegistry, LlmRequest, LlmResponse, LlmUsage, MockLlmBackend,
+    CancellationToken, LlmBackend, LlmBackendError, LlmBatchResponse, LlmEmbedInput,
+    LlmEmbeddingResponse, LlmMultimodalEmbedRequest, LlmProviderRegistry, LlmRequest,
+    LlmRerankDocument, LlmRerankRequest, LlmResponse, LlmUsage, MockLlmBackend,
 };
 #[cfg(feature = "http")]
 pub use http::{OpenAiHttpBackend, OpenAiHttpConfig};
 pub use logical::LlmNode;
-pub use options::{ImageResizeFallback, LlmOptions, OnError, SchemaMode};
+pub use options::{
+    ImageOutputFormat, ImageResizeFallback, LlmOptions, OnError, SchemaMode,
+};
 pub use physical::{LlmExec, MediaPlan, plan_llm};
 
 use std::sync::Arc;
@@ -36,10 +39,12 @@ use datafusion_optimizer::{Analyzer, Optimizer, OptimizerRule};
 pub enum TaskKind {
     /// Text completion.
     Chat,
-    /// Text embedding.
+    /// Text or multimodal embedding.
     Embed,
     /// Text completion with one or more ordered images per prompt.
     Vision,
+    /// Score candidate documents against one query per request.
+    Rerank,
 }
 
 impl TaskKind {
@@ -48,6 +53,7 @@ impl TaskKind {
             Self::Chat => "llm",
             Self::Embed => "embed",
             Self::Vision => "vlm",
+            Self::Rerank => "rerank",
         }
     }
 }
@@ -63,14 +69,14 @@ pub fn marker_udf() -> Arc<ScalarUDF> {
     marker(TaskKind::Chat)
 }
 
-/// Creates the SQL markers for embedding and vision.
+/// Creates the SQL markers for embedding, vision, and reranking.
 ///
 /// # Public Only for Internal Use:
 /// This is not a public API and is for internal use only; see [API policy] for details.
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
-pub fn multimodal_marker_udfs() -> [Arc<ScalarUDF>; 2] {
-    [TaskKind::Embed, TaskKind::Vision].map(marker)
+pub fn multimodal_marker_udfs() -> [Arc<ScalarUDF>; 3] {
+    [TaskKind::Embed, TaskKind::Vision, TaskKind::Rerank].map(marker)
 }
 
 fn marker(kind: TaskKind) -> Arc<ScalarUDF> {

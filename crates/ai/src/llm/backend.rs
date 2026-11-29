@@ -32,6 +32,48 @@ pub struct LlmRequest {
     pub options: Arc<LlmOptions>,
 }
 
+/// A multimodal embedding input with optional text and ordered resolved media.
+#[derive(Debug, Clone)]
+pub struct LlmEmbedInput {
+    /// Text to embed, when present.
+    pub text: Option<String>,
+    /// Media to embed in input order. Empty for a text-only row.
+    pub media: Vec<ResolvedMedia>,
+}
+
+/// A batch of text, media, or combined inputs for [`LlmBackend::embed_multimodal`].
+#[derive(Debug, Clone)]
+pub struct LlmMultimodalEmbedRequest {
+    /// Provider model identifier.
+    pub model: String,
+    /// Embedding inputs in row order. Each contains text, media, or both.
+    pub inputs: Vec<LlmEmbedInput>,
+    /// Validated inference options.
+    pub options: Arc<LlmOptions>,
+}
+
+/// A candidate to score against the query in an [`LlmRerankRequest`].
+#[derive(Debug, Clone)]
+pub enum LlmRerankDocument {
+    /// A text document.
+    Text(String),
+    /// One or more resolved media items in input order.
+    Media(Vec<ResolvedMedia>),
+}
+
+/// A batch of candidate documents that share a query for [`LlmBackend::rerank`].
+#[derive(Debug, Clone)]
+pub struct LlmRerankRequest {
+    /// Provider model identifier.
+    pub model: String,
+    /// Query shared by all documents in this request.
+    pub query: String,
+    /// Candidate documents in input row order.
+    pub documents: Vec<LlmRerankDocument>,
+    /// Validated inference options.
+    pub options: Arc<LlmOptions>,
+}
+
 /// Token usage reported by the provider for a successful request.
 #[derive(Debug, Clone, Copy)]
 pub struct LlmUsage {
@@ -55,6 +97,15 @@ pub struct LlmResponse {
 pub struct LlmEmbeddingResponse {
     /// One vector of the requested dimension per prompt.
     pub outputs: Vec<Vec<f32>>,
+    /// Usage, when the provider reports it.
+    pub usage: Option<LlmUsage>,
+}
+
+/// Ordered results from a multimodal embedding or rerank request.
+#[derive(Debug)]
+pub struct LlmBatchResponse<T> {
+    /// One result per input in request order, including row-local errors.
+    pub outputs: Vec<std::result::Result<T, LlmBackendError>>,
     /// Usage, when the provider reports it.
     pub usage: Option<LlmUsage>,
 }
@@ -91,7 +142,7 @@ impl LlmEmbeddingResponse {
 
 /// Failure classification for a single backend attempt. Messages may be shown
 /// in query errors or logs and should be safe for those audiences.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum LlmBackendError {
     /// The provider has throttled the request.
     RateLimited {
@@ -206,6 +257,32 @@ pub trait LlmBackend: Debug + Send + Sync {
             message: "provider does not support embeddings".into(),
         })
     }
+
+    /// Runs one embedding attempt for a batch with media inputs. The executor
+    /// uses [`Self::embed`] when every input in the batch contains only text.
+    async fn embed_multimodal(
+        &self,
+        _request: LlmMultimodalEmbedRequest,
+        _cancel: CancellationToken,
+    ) -> std::result::Result<LlmBatchResponse<Vec<f32>>, LlmBackendError> {
+        Err(LlmBackendError::Permanent {
+            status: None,
+            message: "provider does not support multimodal embeddings".into(),
+        })
+    }
+
+    /// Scores documents against a shared query. Scores must be finite and in
+    /// document order. A request error applies to the full batch.
+    async fn rerank(
+        &self,
+        _request: LlmRerankRequest,
+        _cancel: CancellationToken,
+    ) -> std::result::Result<LlmBatchResponse<f32>, LlmBackendError> {
+        Err(LlmBackendError::Permanent {
+            status: None,
+            message: "provider does not support reranking".into(),
+        })
+    }
 }
 
 /// The built-in deterministic backend. Completions echo the prompt for both
@@ -229,6 +306,7 @@ impl LlmBackend for MockLlmBackend {
             TaskKind::Chat => None,
             TaskKind::Embed => Some(32),
             TaskKind::Vision => Some(1),
+            TaskKind::Rerank => Some(32),
         }
     }
 
@@ -270,6 +348,67 @@ impl LlmBackend for MockLlmBackend {
             .map(|prompt| vec![prompt.len() as f32; dimension])
             .collect();
         Ok(LlmEmbeddingResponse {
+            outputs,
+            usage: None,
+        })
+    }
+
+    async fn embed_multimodal(
+        &self,
+        request: LlmMultimodalEmbedRequest,
+        cancel: CancellationToken,
+    ) -> std::result::Result<LlmBatchResponse<Vec<f32>>, LlmBackendError> {
+        if cancel.is_cancelled() {
+            return Err(LlmBackendError::Cancelled);
+        }
+        let dimension = request.options.embedding_dimension().map_err(|error| {
+            LlmBackendError::SchemaMismatch {
+                message: error.to_string(),
+            }
+        })? as usize;
+        let outputs = request
+            .inputs
+            .into_iter()
+            .map(|input| {
+                let text_bytes = input.text.map_or(0, |text| text.len()) as f32;
+                let media_bytes: f32 = input
+                    .media
+                    .iter()
+                    .map(|media| media.bytes.len() as f32)
+                    .sum();
+                Ok(vec![text_bytes + media_bytes; dimension])
+            })
+            .collect();
+        Ok(LlmBatchResponse {
+            outputs,
+            usage: None,
+        })
+    }
+
+    async fn rerank(
+        &self,
+        request: LlmRerankRequest,
+        cancel: CancellationToken,
+    ) -> std::result::Result<LlmBatchResponse<f32>, LlmBackendError> {
+        if cancel.is_cancelled() {
+            return Err(LlmBackendError::Cancelled);
+        }
+        let outputs = request
+            .documents
+            .into_iter()
+            .map(|document| {
+                let score = match document {
+                    LlmRerankDocument::Text(text) => {
+                        u8::from(text.contains(&request.query)).into()
+                    }
+                    LlmRerankDocument::Media(media) => {
+                        media.iter().map(|item| item.bytes.len() as f32).sum()
+                    }
+                };
+                Ok(score)
+            })
+            .collect();
+        Ok(LlmBatchResponse {
             outputs,
             usage: None,
         })

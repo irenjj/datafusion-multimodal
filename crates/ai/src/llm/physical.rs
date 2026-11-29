@@ -29,6 +29,7 @@ use datafusion_physical_plan::{
 use datafusion_session::Session;
 
 use super::logical::{LlmNode, validate_media_field};
+use super::options::ParsedOptions;
 use super::stream::{Dispatch, LlmMetrics, LlmStream};
 use super::{LlmOptions, LlmProviderRegistry, OnError, TaskKind};
 use crate::{
@@ -57,33 +58,33 @@ pub fn plan_llm(
         return internal_err!("LlmProject requires one input");
     };
     // Bind qualified column names before the conversion to Arrow drops table qualifiers.
-    let prompt = create_physical_expr(
-        node.prompt_expr(),
-        logical_input.schema(),
-        session.execution_props(),
-        planning_context,
-    )?;
+    let compile = |expr: &_| {
+        create_physical_expr(
+            expr,
+            logical_input.schema(),
+            session.execution_props(),
+            planning_context,
+        )
+    };
+    let prompt = compile(node.prompt_expr())?;
     let registry = session
         .config()
         .get_extension::<LlmProviderRegistry>()
         .unwrap_or_default();
-    let media = node
-        .media_expr()
-        .map(|expr| {
-            create_physical_expr(
-                expr,
-                logical_input.schema(),
-                session.execution_props(),
-                planning_context,
-            )
-            .map(MediaPlan::new)
-        })
-        .transpose()?;
-    let media = bind_session_media(media, node.task_kind(), session.config())?;
-    Ok(Some(Arc::new(LlmExec::try_new_task_with_registry(
+    let secondary = if let Some(candidate) = node.candidate_expr() {
+        Some(SecondaryInput::Candidate(compile(candidate)?))
+    } else {
+        let media = node
+            .media_expr()
+            .map(|expr| compile(expr).map(MediaPlan::new))
+            .transpose()?;
+        bind_session_media(media, node.task_kind(), session.config())?
+            .map(SecondaryInput::Media)
+    };
+    Ok(Some(Arc::new(LlmExec::build_with_registry(
         Arc::clone(input),
         prompt,
-        media,
+        secondary,
         node.task_kind(),
         node.model().to_owned(),
         node.options_json(),
@@ -92,7 +93,7 @@ pub fn plan_llm(
     )?)))
 }
 
-/// The physical media expression and resolver for vision inference.
+/// The physical media expression and resolver for inference with media inputs.
 #[derive(Clone)]
 pub struct MediaPlan {
     pub(super) expr: Arc<dyn PhysicalExpr>,
@@ -133,11 +134,16 @@ fn bind_session_media(
     kind: TaskKind,
     config: &SessionConfig,
 ) -> Result<Option<MediaPlan>> {
-    if kind != TaskKind::Vision {
-        return Ok(media);
+    let Some(media) = media else {
+        return if kind == TaskKind::Vision {
+            plan_err!("Vision requires a media expression")
+        } else {
+            Ok(None)
+        };
+    };
+    if kind == TaskKind::Chat {
+        return plan_err!("Only vision inference accepts media for chat completions");
     }
-    let media = media
-        .ok_or_else(|| plan_datafusion_err!("Vision requires a media expression"))?;
     let resolver = config
         .get_extension::<ObjectStoreMediaResolver>()
         .map(|resolver| resolver as Arc<dyn MediaResolver>)
@@ -147,11 +153,32 @@ fn bind_session_media(
                 .map(|resolver| Arc::clone(resolver.as_ref()))
         })
         .ok_or_else(|| {
-            plan_datafusion_err!(
-                "Vision requires a media resolver extension in SessionConfig"
-            )
+            if kind == TaskKind::Embed {
+                plan_datafusion_err!(
+                    "Embed requires a media resolver extension in SessionConfig. Legacy v2 workers reject this plan with: Only vision inference accepts media"
+                )
+            } else {
+                plan_datafusion_err!(
+                    "{kind:?} requires a media resolver extension in SessionConfig"
+                )
+            }
         })?;
     Ok(Some(media.with_resolver(resolver)))
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum SecondaryInput {
+    Media(MediaPlan),
+    Candidate(Arc<dyn PhysicalExpr>),
+}
+
+impl SecondaryInput {
+    pub(super) fn expr(&self) -> &Arc<dyn PhysicalExpr> {
+        match self {
+            Self::Media(media) => media.expr(),
+            Self::Candidate(expr) => expr,
+        }
+    }
 }
 
 /// Physical plan that evaluates prompts and appends asynchronous LLM results.
@@ -159,7 +186,7 @@ fn bind_session_media(
 pub struct LlmExec {
     input: Arc<dyn ExecutionPlan>,
     prompt: Arc<dyn PhysicalExpr>,
-    media: Option<MediaPlan>,
+    secondary: Option<SecondaryInput>,
     dispatch: Arc<Dispatch>,
     canonical_options_json: String,
     output_col: String,
@@ -203,9 +230,25 @@ impl LlmExec {
         self.dispatch.kind
     }
 
-    /// Returns the bound media plan for vision inference.
+    /// Returns the bound media plan for inference with media inputs.
     pub fn media(&self) -> Option<&MediaPlan> {
-        self.media.as_ref()
+        match &self.secondary {
+            Some(SecondaryInput::Media(media)) => Some(media),
+            _ => None,
+        }
+    }
+
+    /// Returns the text candidate expression for text reranking.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn candidate(&self) -> Option<&Arc<dyn PhysicalExpr>> {
+        match &self.secondary {
+            Some(SecondaryInput::Candidate(candidate)) => Some(candidate),
+            _ => None,
+        }
     }
 
     /// Builds an operator with a prompt bound to the input schema. Each operator
@@ -249,26 +292,100 @@ impl LlmExec {
         output_col: String,
         registry: &LlmProviderRegistry,
     ) -> Result<Self> {
+        Self::build_with_registry(
+            input,
+            prompt,
+            media.map(SecondaryInput::Media),
+            kind,
+            model,
+            options_json,
+            output_col,
+            registry,
+        )
+    }
+
+    /// Builds a text rerank operator with a query and a string candidate expression.
+    ///
+    /// # Errors
+    /// Returns a planning error for invalid candidate type, options, or provider settings.
+    pub fn try_new_rerank_with_registry(
+        input: Arc<dyn ExecutionPlan>,
+        query: Arc<dyn PhysicalExpr>,
+        candidate: Arc<dyn PhysicalExpr>,
+        model: String,
+        options_json: &str,
+        output_col: String,
+        registry: &LlmProviderRegistry,
+    ) -> Result<Self> {
+        Self::build_with_registry(
+            input,
+            query,
+            Some(SecondaryInput::Candidate(candidate)),
+            TaskKind::Rerank,
+            model,
+            options_json,
+            output_col,
+            registry,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn build_with_registry(
+        input: Arc<dyn ExecutionPlan>,
+        prompt: Arc<dyn PhysicalExpr>,
+        secondary: Option<SecondaryInput>,
+        kind: TaskKind,
+        model: String,
+        options_json: &str,
+        output_col: String,
+        registry: &LlmProviderRegistry,
+    ) -> Result<Self> {
         if model.trim().is_empty() {
             return plan_err!("LlmExec model must be non-empty");
         }
         if output_col.trim().is_empty() {
             return plan_err!("LlmExec output column must be non-empty");
         }
-        match (kind, &media) {
-            (TaskKind::Vision, Some(media)) if media.resolver.is_some() => {
+        match (kind, &secondary) {
+            (TaskKind::Chat, Some(SecondaryInput::Media(_))) => {
+                return plan_err!(
+                    "Only vision inference accepts media for chat completions"
+                );
+            }
+            (_, Some(SecondaryInput::Media(media))) if media.resolver.is_some() => {
                 validate_media_field(
                     media.expr.return_field(input.schema().as_ref())?.as_ref(),
+                    kind,
                 )?;
             }
             (TaskKind::Vision, _) => {
                 return plan_err!("Vision requires a media expression and resolver");
             }
-            (_, Some(_)) => return plan_err!("Only vision inference accepts media"),
+            (_, Some(SecondaryInput::Media(_))) => {
+                return plan_err!("{kind:?} requires a media resolver");
+            }
+            (TaskKind::Rerank, None) => {
+                return plan_err!("Rerank requires a text candidate or media expression");
+            }
+            (_, Some(SecondaryInput::Candidate(candidate))) => {
+                let data_type = candidate.data_type(input.schema().as_ref())?;
+                if !data_type.is_string() && !data_type.is_null() {
+                    return plan_err!(
+                        "Rerank text candidate must be a string, got {data_type}"
+                    );
+                }
+            }
             (_, None) => {}
         }
-        let (options, canonical_options_json, schema) = LlmOptions::parse(options_json)?;
-        let output_field = options.output_field(kind, &output_col, schema.as_ref())?;
+        let ParsedOptions {
+            options,
+            canonical,
+            schema,
+            ..
+        } = LlmOptions::parse(options_json, kind)?;
+        let has_media = matches!(secondary, Some(SecondaryInput::Media(_)));
+        let output_field =
+            options.output_field(kind, has_media, &output_col, schema.as_ref())?;
         let provider_name = options
             .provider
             .as_deref()
@@ -280,9 +397,9 @@ impl LlmExec {
         Ok(Self::new(
             input,
             prompt,
-            media,
+            secondary,
             Arc::new(dispatch),
-            canonical_options_json,
+            canonical,
             output_col,
             output_field,
         ))
@@ -301,14 +418,7 @@ impl LlmExec {
         output_col: String,
         ctx: &TaskContext,
     ) -> Result<Self> {
-        let registry = ctx
-            .session_config()
-            .get_extension::<LlmProviderRegistry>()
-            .ok_or_else(|| {
-                plan_datafusion_err!(
-                    "LlmExec worker decoding requires a LlmProviderRegistry extension in the task's SessionConfig"
-                )
-            })?;
+        let registry = worker_registry(ctx)?;
         Self::try_new_with_registry(
             input,
             prompt,
@@ -347,9 +457,7 @@ impl LlmExec {
         }
         let config = ctx.session_config();
         let media = bind_session_media(media, kind, config)?;
-        let registry = config.get_extension::<LlmProviderRegistry>().ok_or_else(|| {
-            plan_datafusion_err!("LlmExec worker decoding requires a LlmProviderRegistry extension in the task's SessionConfig")
-        })?;
+        let registry = worker_registry(ctx)?;
         Self::try_new_task_with_registry(
             input,
             prompt,
@@ -362,10 +470,40 @@ impl LlmExec {
         )
     }
 
+    /// Builds a text rerank operator with the worker's provider registry.
+    ///
+    /// # Errors
+    /// Returns a planning error for a missing registry or invalid operator settings.
+    ///
+    /// # Public Only for Internal Use:
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub fn try_new_rerank_from_task_context(
+        input: Arc<dyn ExecutionPlan>,
+        query: Arc<dyn PhysicalExpr>,
+        candidate: Arc<dyn PhysicalExpr>,
+        model: String,
+        options_json: &str,
+        output_col: String,
+        ctx: &TaskContext,
+    ) -> Result<Self> {
+        let registry = worker_registry(ctx)?;
+        Self::try_new_rerank_with_registry(
+            input,
+            query,
+            candidate,
+            model,
+            options_json,
+            output_col,
+            &registry,
+        )
+    }
+
     fn new(
         input: Arc<dyn ExecutionPlan>,
         prompt: Arc<dyn PhysicalExpr>,
-        media: Option<MediaPlan>,
+        secondary: Option<SecondaryInput>,
         dispatch: Arc<Dispatch>,
         canonical_options_json: String,
         output_col: String,
@@ -392,7 +530,7 @@ impl LlmExec {
         Self {
             input,
             prompt,
-            media,
+            secondary,
             dispatch,
             canonical_options_json,
             output_col,
@@ -422,6 +560,12 @@ impl CheckpointableTarget for LlmExec {
     fn preserves_row_cardinality(&self) -> bool {
         true
     }
+}
+
+fn worker_registry(ctx: &TaskContext) -> Result<Arc<LlmProviderRegistry>> {
+    ctx.session_config().get_extension::<LlmProviderRegistry>().ok_or_else(|| {
+        plan_datafusion_err!("LlmExec worker decoding requires a LlmProviderRegistry extension in the task's SessionConfig")
+    })
 }
 
 impl DisplayAs for LlmExec {
@@ -456,7 +600,8 @@ impl ExecutionPlan for LlmExec {
         f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
     ) -> Result<TreeNodeRecursion> {
         apply_expression_roots(
-            std::iter::once(&self.prompt).chain(self.media.iter().map(MediaPlan::expr)),
+            std::iter::once(&self.prompt)
+                .chain(self.secondary.iter().map(SecondaryInput::expr)),
             f,
         )
     }
@@ -474,19 +619,28 @@ impl ExecutionPlan for LlmExec {
             &self.input.schema(),
             &input.schema(),
         )?;
-        let media = self
-            .media
+        let secondary = self
+            .secondary
             .clone()
-            .map(|mut media| {
-                media.expr =
-                    rebind_prompt(media.expr, &self.input.schema(), &input.schema())?;
-                Ok::<_, datafusion_common::DataFusionError>(media)
+            .map(|secondary| {
+                let expr = rebind_prompt(
+                    Arc::clone(secondary.expr()),
+                    &self.input.schema(),
+                    &input.schema(),
+                )?;
+                Ok::<_, datafusion_common::DataFusionError>(match secondary {
+                    SecondaryInput::Media(mut media) => {
+                        media.expr = expr;
+                        SecondaryInput::Media(media)
+                    }
+                    SecondaryInput::Candidate(_) => SecondaryInput::Candidate(expr),
+                })
             })
             .transpose()?;
         Ok(Arc::new(Self::new(
             input,
             prompt,
-            media,
+            secondary,
             Arc::clone(&self.dispatch),
             self.canonical_options_json.clone(),
             self.output_col.clone(),
@@ -551,7 +705,7 @@ impl ExecutionPlan for LlmExec {
             self.schema(),
             input,
             Arc::clone(&self.prompt),
-            self.media.clone(),
+            self.secondary.clone(),
             Arc::clone(&self.dispatch),
             LlmMetrics::new(&self.metrics, partition, &self.dispatch.provider_name),
         )))

@@ -19,6 +19,7 @@ workspace = true
 default = ["runtime"]
 runtime = [
     "datafusion-common/object_store",
+    "dep:datafusion-common-runtime",
     "dep:datafusion-execution",
     "dep:datafusion-expr",
     "dep:datafusion-optimizer",
@@ -27,6 +28,8 @@ runtime = [
     "dep:datafusion-session",
     "dep:flate2",
     "dep:futures",
+    "dep:jpeg-decoder",
+    "dep:jpeg-encoder",
     "dep:log",
     "dep:object_store",
     "dep:parking_lot",
@@ -42,6 +45,7 @@ arrow-schema = { workspace = true }
 async-trait = { workspace = true }
 bytes = { workspace = true }
 datafusion-common = { workspace = true }
+datafusion-common-runtime = { workspace = true, optional = true }
 datafusion-execution = { workspace = true, optional = true }
 datafusion-expr = { workspace = true, optional = true }
 datafusion-optimizer = { workspace = true, optional = true }
@@ -51,6 +55,8 @@ datafusion-session = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 httpdate = { workspace = true, optional = true }
+jpeg-decoder = { workspace = true, optional = true }
+jpeg-encoder = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }

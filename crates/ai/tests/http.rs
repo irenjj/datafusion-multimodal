@@ -11,9 +11,10 @@ use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use datafusion_ai::ResolvedMedia;
 use datafusion_ai::llm::{
-    CancellationToken, LlmBackend, LlmBackendError, LlmExec, LlmOptions,
-    LlmProviderRegistry, LlmRequest, LlmResponse, OpenAiHttpBackend, OpenAiHttpConfig,
-    TaskKind,
+    CancellationToken, LlmBackend, LlmBackendError, LlmEmbedInput, LlmExec,
+    LlmMultimodalEmbedRequest, LlmOptions, LlmProviderRegistry, LlmRequest,
+    LlmRerankDocument, LlmRerankRequest, LlmResponse, OpenAiHttpBackend,
+    OpenAiHttpConfig, TaskKind,
 };
 use datafusion_common::{DataFusionError, Result};
 use datafusion_execution::TaskContext;
@@ -125,7 +126,6 @@ fn request(options: LlmOptions) -> LlmRequest {
 
 #[tokio::test]
 async fn embeddings_send_dimensions_only_when_enabled() {
-    let legacy = json!({"model": "test-model", "input": ["prompt"]}).to_string();
     for (options, dimensions) in [
         (r#"{"dimension":2}"#, false),
         (r#"{"dimension":2,"send_dimensions":false}"#, false),
@@ -139,14 +139,25 @@ async fn embeddings_send_dimensions_only_when_enabled() {
                 capture.request_line,
                 "POST /provider/v1/embeddings HTTP/1.1"
             );
-            if dimensions {
-                assert_eq!(
-                    capture.body,
-                    json!({"model": "test-model", "input": ["prompt"], "dimensions": 2})
-                );
-            } else {
-                assert_eq!(capture.raw_body, legacy.as_bytes());
-            }
+            // serde_json's preserve_order can be enabled by another workspace crate.
+            let insertion_order = json!({"z": 0, "a": 1})
+                .as_object()
+                .unwrap()
+                .keys()
+                .next()
+                .unwrap()
+                == "z";
+            let expected = match (insertion_order, dimensions) {
+                (false, false) => r#"{"input":["prompt"],"model":"test-model"}"#,
+                (false, true) => {
+                    r#"{"dimensions":2,"input":["prompt"],"model":"test-model"}"#
+                }
+                (true, false) => r#"{"model":"test-model","input":["prompt"]}"#,
+                (true, true) => {
+                    r#"{"model":"test-model","input":["prompt"],"dimensions":2}"#
+                }
+            };
+            assert_eq!(capture.raw_body, expected.as_bytes());
             let body = r#"{"data":[{"index":0,"embedding":[0.25,0.5]}]}"#;
             socket
                 .write_all(reply("200 OK", "", body).as_bytes())
@@ -160,6 +171,204 @@ async fn embeddings_send_dimensions_only_when_enabled() {
         .unwrap();
         assert_eq!(result.unwrap().outputs, [vec![0.25, 0.5]]);
     }
+}
+
+fn image() -> ResolvedMedia {
+    ResolvedMedia {
+        bytes: b"image".as_slice().into(),
+        mime: Some("image/png".into()),
+        etag: None,
+    }
+}
+
+#[tokio::test]
+async fn multimodal_embeddings_send_object_inputs_and_isolate_multi_image_rows() {
+    let (listener, backend) = bind(None).await;
+    let request = LlmMultimodalEmbedRequest {
+        model: "test-model".into(),
+        inputs: vec![
+            LlmEmbedInput {
+                text: Some("caption".into()),
+                media: vec![image()],
+            },
+            LlmEmbedInput {
+                text: None,
+                media: vec![image(), image()],
+            },
+            LlmEmbedInput {
+                text: None,
+                media: vec![image()],
+            },
+            LlmEmbedInput {
+                text: Some("text only".into()),
+                media: vec![],
+            },
+        ],
+        options: Arc::new(LlmOptions {
+            dimension: Some(2),
+            send_dimensions: Some(true),
+            ..Default::default()
+        }),
+    };
+    let (response, ()) = timeout(TEST_TIMEOUT, async {
+        tokio::join!(backend.embed_multimodal(request, CancellationToken::new()), async {
+            let (capture, mut socket) = read_request(&listener).await;
+            assert_eq!(capture.request_line, "POST /provider/v1/embeddings HTTP/1.1");
+            let uri = "data:image/png;base64,aW1hZ2U=";
+            assert_eq!(capture.body, json!({"model":"test-model","input":[
+                {"text":"caption", "image":uri}, {"image":uri}, {"text":"text only"}
+            ], "dimensions":2}));
+            let body = r#"{"data":[{"index":2,"embedding":[3,3]},{"index":0,"embedding":[1,1]},{"index":1,"embedding":[2,2]}]}"#;
+            socket.write_all(reply("200 OK", "", body).as_bytes()).await.unwrap();
+        })
+    }).await.unwrap();
+    let [first, invalid, third, fourth]: [_; 4] =
+        response.unwrap().outputs.try_into().unwrap();
+    assert_eq!(first.unwrap(), [1.0, 1.0]);
+    assert!(
+        matches!(invalid, Err(LlmBackendError::Permanent { message, .. }) if message.contains("only one image per input"))
+    );
+    assert_eq!(third.unwrap(), [2.0, 2.0]);
+    assert_eq!(fourth.unwrap(), [3.0, 3.0]);
+}
+
+#[tokio::test]
+async fn rerank_http_reorders_documents_and_filters_unsupported_media_rows() {
+    let (listener, backend) = bind(None).await;
+    let request = LlmRerankRequest {
+        model: "ranker".into(),
+        query: "q".into(),
+        documents: vec![
+            LlmRerankDocument::Text("first".into()),
+            LlmRerankDocument::Media(vec![image(), image()]),
+            LlmRerankDocument::Media(vec![image()]),
+        ],
+        options: Arc::default(),
+    };
+    let (response, ()) = timeout(TEST_TIMEOUT, async {
+        tokio::join!(backend.rerank(request, CancellationToken::new()), async {
+            let (capture, mut socket) = read_request(&listener).await;
+            assert_eq!(capture.request_line, "POST /provider/v1/rerank HTTP/1.1");
+            assert_eq!(capture.body, json!({"model":"ranker", "query":"q", "documents":[
+                "first", {"image":"data:image/png;base64,aW1hZ2U="}
+            ]}));
+            let body = r#"{"results":[{"index":1,"relevance_score":0.75},{"index":0,"relevance_score":0.25}],"usage":{"total_tokens":19},"meta":{}}"#;
+            socket.write_all(reply("200 OK", "", body).as_bytes()).await.unwrap();
+        })
+    }).await.unwrap();
+    let response = response.unwrap();
+    assert_eq!(response.usage.unwrap().input_tokens, 19);
+    let [first, invalid, third]: [_; 3] = response.outputs.try_into().unwrap();
+    assert_eq!(first.unwrap(), 0.25);
+    assert!(
+        matches!(invalid, Err(LlmBackendError::Permanent { message, .. }) if message.contains("only one image per input"))
+    );
+    assert_eq!(third.unwrap(), 0.75);
+}
+
+#[tokio::test]
+async fn rerank_http_reports_schema_mismatches_and_isolates_bad_scores() {
+    let (listener, backend) = bind(None).await;
+    let request = LlmRerankRequest {
+        model: "ranker".into(),
+        query: "q".into(),
+        documents: vec![
+            LlmRerankDocument::Text("first".into()),
+            LlmRerankDocument::Text("second".into()),
+        ],
+        options: Arc::default(),
+    };
+    for (entry, row_local) in [
+        (r#",{"relevance_score":0.5}"#, false),
+        (r#",{"index":0,"relevance_score":0.5}"#, false),
+        (r#",{"index":2,"relevance_score":0.5}"#, false),
+        ("", false),
+        (
+            r#",{"index":1,"relevance_score":0.5},{"index":2,"relevance_score":0.75}"#,
+            false,
+        ),
+        (r#",{"index":1,"relevance_score":NaN}"#, false),
+        (r#",{"index":1,"relevance_score":1e999}"#, false),
+        (r#",{"index":1,"relevance_score":3.5e38}"#, true),
+        (r#",{"index":1,"relevance_score":1e-50}"#, true),
+        (r#",{"index":1,"relevance_score":"Infinity"}"#, true),
+        (r#",{"index":1}"#, true),
+    ] {
+        let body = format!(
+            r#"{{"results":[{{"index":0,"relevance_score":0.25}}{entry}],"usage":{{}},"meta":{{"billed_units":{{"search_units":1}}}}}}"#
+        );
+        let (response, ()) = timeout(TEST_TIMEOUT, async {
+            tokio::join!(
+                backend.rerank(request.clone(), CancellationToken::new()),
+                async {
+                    let (_, mut socket) = read_request(&listener).await;
+                    socket
+                        .write_all(reply("200 OK", "", &body).as_bytes())
+                        .await
+                        .unwrap();
+                }
+            )
+        })
+        .await
+        .unwrap();
+        if row_local {
+            let [first, invalid]: [_; 2] = response.unwrap().outputs.try_into().unwrap();
+            assert_eq!(first.unwrap(), 0.25);
+            assert!(
+                matches!(invalid, Err(LlmBackendError::SchemaMismatch { .. })),
+                "{body}"
+            );
+        } else {
+            assert!(
+                matches!(response, Err(LlmBackendError::SchemaMismatch { .. })),
+                "{body}: {response:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn http_does_not_send_requests_when_every_input_contains_multiple_images() {
+    let (listener, backend) = bind(None).await;
+    let embed = LlmMultimodalEmbedRequest {
+        model: "m".into(),
+        inputs: vec![LlmEmbedInput {
+            text: None,
+            media: vec![image(), image()],
+        }],
+        options: Arc::new(LlmOptions {
+            dimension: Some(2),
+            ..Default::default()
+        }),
+    };
+    let rerank = LlmRerankRequest {
+        model: "m".into(),
+        query: "q".into(),
+        documents: vec![LlmRerankDocument::Media(vec![image(), image()])],
+        options: Arc::default(),
+    };
+    let cancel = CancellationToken::new();
+    let (embed, rerank) = timeout(TEST_TIMEOUT, async {
+        tokio::join!(
+            backend.embed_multimodal(embed, cancel.clone()),
+            backend.rerank(rerank, cancel)
+        )
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        embed.unwrap().outputs.as_slice(),
+        [Err(LlmBackendError::Permanent { .. })]
+    ));
+    assert!(matches!(
+        rerank.unwrap().outputs.as_slice(),
+        [Err(LlmBackendError::Permanent { .. })]
+    ));
+    assert!(
+        timeout(Duration::from_millis(20), listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
