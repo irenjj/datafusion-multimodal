@@ -34,7 +34,10 @@ pub use dag::{
 };
 pub use gc::{GcReport, gc_stage};
 #[cfg(feature = "lake")]
-pub use lake::backfill_lance;
+pub use lake::{
+    LanceBackfillJob, LanceIndexKind, backfill_lance, build_lance_index,
+    finalize_lance_backfill, prepare_lance_backfill, write_lance_backfill_unit,
+};
 pub use manifest_table::StageOutputReader;
 pub use plan::{
     DistCodecs, FileExtensionCodec, FileExtensionCodecRegistry, PreparedStage,

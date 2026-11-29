@@ -7,14 +7,14 @@ use std::process::{Child, ChildStdin, ChildStdout};
 
 use super::*;
 
-struct Daemon {
+pub(super) struct Daemon {
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
 }
 
 impl Daemon {
-    fn start() -> Result<Self> {
+    pub(super) fn start() -> Result<Self> {
         let mut child = worker()
             .arg("serve")
             .stdin(Stdio::piped())
@@ -28,7 +28,7 @@ impl Daemon {
         })
     }
 
-    fn send(&mut self, request: &Value) -> Result<Value> {
+    pub(super) fn send(&mut self, request: &Value) -> Result<Value> {
         self.send_bytes(&serde_json::to_vec(request)?)
     }
 
@@ -41,13 +41,13 @@ impl Daemon {
         Ok(serde_json::from_str(&line)?)
     }
 
-    fn success(&mut self, request: &Value) -> Result<Value> {
+    pub(super) fn success(&mut self, request: &Value) -> Result<Value> {
         let reply = self.send(request)?;
         assert_eq!(reply["ok"], true, "{reply}");
         Ok(reply["result"].clone())
     }
 
-    fn finish(self, close_input: bool) -> Result<()> {
+    pub(super) fn finish(self, close_input: bool) -> Result<()> {
         let Self {
             child,
             input,

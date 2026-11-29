@@ -196,9 +196,17 @@ assert StageResult.load("/shared/out").data_uris() == result.data_uris()
 print(result.output_rows, result.dlq_uris())
 ```
 
-Pass `execution_mode`, `pool_size`, `max_global_inflight`, and `splits_per_minute` to control dispatch through the SDK. Set `max_rpm`, `max_tpm`, `adaptive_concurrency`, `adaptive_cooldown`, and `adaptive_increase_every` to configure the feedback-based limits. The driver defaults to actor mode, and `pool_size` applies to actors. Pass table bindings through `tables`, `stage_tables`, `stage_dlq_tables`, or `lance_tables`. Each accepts a name-to-path mapping or an iterable of `name=path` strings. Table names must be unique across the bindings. Pass a worker environment dictionary in `secrets` for stdin transport or a regular mode-0600 file in `secrets_file`.
+Pass `execution_mode`, `pool_size`, `max_global_inflight`, and `splits_per_minute` to control dispatch through the SDK. Set `max_rpm`, `max_tpm`, `adaptive_concurrency`, `adaptive_cooldown`, and `adaptive_increase_every` to configure the feedback-based limits. The driver defaults to actor mode, and `pool_size` applies to actors. Pass table bindings through `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, or `paimon_tables`. Each accepts a name-to-path mapping or an iterable of `name=path` strings. Table names must be unique across the bindings. Pass a worker environment dictionary in `secrets` for stdin transport or a regular mode-0600 file in `secrets_file`.
 
-Build `dist-worker` with `--features lake` to plan Lance scans. Add `s3` for `s3://bucket/dataset.lance` and `ai-http` for HTTP inference. Use repeatable `--lance-table name=PATH_OR_URI` bindings with `plan` or `run-local`. The planner records S3 bucket origins, and workers rebuild their bucket bindings from the AWS environment before opening the recorded snapshot. Scans emit Blob references. Vision inference resolves those references through `LakeMediaResolver` when it needs the payload. The `--paimon-table` flag is unavailable.
+### Lake stage bindings
+
+Build `dist-worker` with `--features lake` to plan Lance and Paimon scans. Add `s3` for `s3://bucket/dataset.lance` and `ai-http` for HTTP inference. Use repeatable `--lance-table name=PATH_OR_URI` or `--paimon-table name=PATH_OR_URI` with `plan` or `run-local`. The Ray driver accepts both flags. For a daemon, send `plan` with an `options` object containing `sql`, optional `output_root` and `sink.row_key`, and any binding arrays `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, `paimon_tables`. Pass the returned stage job to `load_job` or write it as the stateless worker's job file.
+
+The Lance planner records S3 bucket origins. Workers rebuild the bucket bindings from the AWS environment before opening the recorded snapshot. Scans emit Blob references. Vision inference resolves those references through `LakeMediaResolver` when it needs the payload.
+
+Paimon bindings support local paths and `file://` URIs that every worker can read. The Lake scan template and split payload carry the table path, snapshot and schema identity in the existing stage-job format. Each worker opens its assigned splits using its local Lake runtime. Dist rejects remote Paimon bindings before opening storage. The pinned Paimon build enables filesystem and memory FileIO, and Lake's path opener constructs its own FileIO without a credential provider.
+
+### Lance backfill
 
 ```bash
 dist-worker run-local --lance-table clips=/shared/clips.lance \
@@ -209,13 +217,70 @@ dist-worker backfill-lance --dataset /shared/clips.lance \
   --stage-output-root /shared/clip-scores
 ```
 
-Backfill requires the current Lance snapshot, one winning split covering each whole fragment, every visible row, and zero DLQ rows. Unfiltered scans with order-preserving projections can use the visible row order directly. For operators that may reorder rows, include an unchanged source column as `--row-key`. Keys must be unique and non-null within each fragment. Backfill reads the visible keys from the pinned fragment, aligns the winning rows, and excludes the key from the new columns. It fills deleted physical offsets with NULLs or type defaults for non-nullable fields and retains the deletion vectors. Backfill verifies each winner's size, SHA-256 and row count, then commits the new schema and column files together. Row ranges are rejected. Paimon backfill requires atomic schema-and-snapshot publication.
+Backfill requires the current Lance snapshot, one winning split covering each whole fragment, every visible row, Lake split provenance and zero DLQ rows. Use an unfiltered scan with order-preserving projections for positional alignment. For operators that may reorder rows, include an unchanged source column as `--row-key`. Its keys must be unique and non-null within each fragment. Backfill reads the pinned fragment's visible keys, aligns the winners, and consumes the key column. It fills deleted physical offsets with NULLs or type defaults for non-nullable fields and retains the deletion vectors. Use a stage finalized directly from the Lake scan. Backfill rejects row ranges and replay-merged manifests. Paimon backfill requires atomic schema-and-snapshot publication.
+
+The single `backfill-lance` command runs the three steps sequentially and returns `{"dataset_version": N}`. To distribute the work, prepare the job once, launch a writer per fragment, and finalize with one selected receipt per fragment. This example uses a two-fragment job with IDs 0 and 1. Read `units[].fragment_id` from the actual job to obtain the full inventory.
+
+```bash
+dist-worker prepare-lance-backfill --dataset /shared/clips.lance \
+  --stage-output-root /shared/clip-scores --out backfill-job.json
+dist-worker write-lance-backfill-unit --job backfill-job.json --fragment-id 0 --attempt-id 0 > receipt-0.json &
+first=$!
+dist-worker write-lance-backfill-unit --job backfill-job.json --fragment-id 1 --attempt-id 0 > receipt-1.json &
+second=$!
+first_status=0
+second_status=0
+wait "$first" || first_status=$?
+wait "$second" || second_status=$?
+if [[ $first_status == 0 && $second_status == 0 ]]; then
+  jq -s . receipt-0.json receipt-1.json | dist-worker finalize-lance-backfill --job backfill-job.json
+fi
+```
+
+The `df-lance-backfill-job-v1` JSON carries the Lake plan and dataset URI, physical fragment inventory, alignment mode, input schema, stage store and root, and winner checkpoints. Each checkpoint includes the split bytes, relative Parquet path, size, SHA-256 and visible row count. Workers use the whole checkpoint inventory to validate the split bindings. Each worker downloads and validates its assigned winner and, for key alignment, scans only its assigned fragment's source keys. Writers publish immutable column files. The coordinator commits the new schema and column files in one manifest publication.
+
+Increase `--attempt-id` when retrying a fragment in a prepared job. The receipt ID combines its scheduler attempt number with a SHA-256 digest of the job fingerprint, fragment ID and attempt number. The job fingerprint binds a unique preparation to its Lake plan and winner inventory. The coordinator rejects missing, duplicate and foreign receipts. If a worker exhausts its attempts, the SDK leaves the dataset at its baseline. If the dataset advances between preparation and finalization, prepare again from a stage pinned to the current source snapshot. An atomic manifest create conflict is surfaced to the caller.
+
+Abandoned attempts and losing concurrent backfills can leave unreferenced files in Lance's data directory. Use Lance's `cleanup_old_versions` with your dataset retention period. By default it retains unverified files for seven days so in-progress writers can finish. Use `delete_unverified=true` for earlier removal only after draining all writes to the dataset. Lance version cleanup also removes old snapshots eligible under the configured retention period.
+
+The `df-worker-serve-v1` daemon accepts `prepare_lance_backfill` with `dataset` and `stage_output_root`. Send `write_lance_backfill_unit` with `job`, `fragment_id` and `attempt_id`, or load the job once with `load_lance_backfill_job` and send its `job_id` on writes. Send `finalize_lance_backfill` with `job` and the receipts array. All use the same reply envelope as stage commands.
+
+```python
+from stage_sdk import backfill_lance
+
+version = backfill_lance(
+    "/shared/clips.lance",
+    "/shared/clip-scores",
+    worker="dist-worker",
+    execution_mode="actor",
+    concurrency=4,
+    pool_size=4,
+    timeout=60,
+    max_attempts=3,
+)
+```
+
+The SDK defaults to `local` subprocesses. Choose `actor` or `task` for Ray. All three modes use the same attempt timeout and retry policy. `pool_size` applies to actors. A Ray address selects a cluster for the Ray modes. Supply credentials with `secrets` or a mode-0600 `secrets_file`. The SDK sends the environment settings to the driver over stdin and the driver passes a Ray object reference to actors or tasks.
 
 S3 backfill uses create-only copies for new column files and conditional puts for manifest publication. When `AWS_COPY_IF_NOT_EXISTS` is unset, `dist-worker` checks the staged object's size with HEAD, reads the bytes, then publishes with a single conditional `PutObject` (`PutMode::Create` and `If-None-Match: *`). The gateway must enforce that condition, which Dist already requires for its commits. A conflicting destination is preserved. Explicitly setting `AWS_COPY_IF_NOT_EXISTS` selects the native object-store mode. In native `multipart` mode, the gateway must support `UploadPartCopy` and enforce `If-None-Match: *` on `CompleteMultipartUpload`. Some S3-compatible gateways ignore that completion condition.
 
 The default create-only copy limit is 64 MiB per staged column file. The compatibility fixture produced 346-byte files for a single score column across three fragments. The limit leaves room for larger fragments while bounding payload memory, which grows with the file size and adds up across concurrent copies. Set `DF_DIST_S3_CREATE_COPY_MAX_BYTES` to a positive decimal byte count to allow larger files with the default copy mode. Invalid values fail during S3 store construction. A file above the limit, or a byte count that differs from HEAD, fails before the destination is written.
 
-The in-memory and loopback S3 tests exercise the complete backfill with a percent-encoded S3 path. The loopback gateway accepts conditional puts, rejects a duplicate publication, and returns `411 MissingContentLength` for the native multipart copy without a content length. Backfill reports the operation, fragment, dataset or object path, error variant, and available HTTP status and S3 code. Gateway response bodies and request URLs are omitted. Gateway compatibility requires a separate test against the actual endpoint.
+The in-memory and loopback S3 tests exercise all three phases with a percent-encoded S3 path. The tests count winner GETs per worker, and the loopback gateway requires a conditional put for column publication. It rejects a duplicate put and returns `411 MissingContentLength` for the native multipart copy without a content length. Backfill reports the operation, fragment, dataset or object path, error variant, and available HTTP status and S3 code. Lance errors such as `CommitConflict`, `Schema` and `IO` appear as allowlisted labels. Diagnostics omit gateway response bodies, request URLs and raw Lance error text. Gateway compatibility requires a separate test against the actual endpoint.
+
+### Lance index build
+
+Use `build-lance-index` on a local Lance dataset or an S3 dataset bound through the AWS environment. Build an IVF-Flat vector index on a fixed-size list of Float32 values or a BM25 full-text index on a string column. Vector builds default to one IVF partition with `l2` distance. The supported metrics are `l2`, `cosine` and `dot`. Only vector builds accept `--num-partitions` and `--metric`. Default names use the `_ivf_flat` or `_fts` suffix. The reply contains `dataset_version` and `index_name`.
+
+```bash
+dist-worker build-lance-index --dataset /shared/clips.lance --column embedding --kind vector \
+  --num-partitions 4 --metric cosine --name clip_vectors
+dist-worker build-lance-index --dataset /shared/clips.lance --column caption --kind fts
+```
+
+The SDK equivalent is `build_lance_index(dataset, column, kind="vector", num_partitions=4, metric="cosine")`. It returns the same fields as the CLI.
+
+### Receipts and DLQ replay
 
 Worker receipts carry `input_tokens`, `output_tokens`, `llm_requests` and `llm_retries` under `metrics`. Token counts use the usage reported by the provider for successful responses. A response without usage contributes zero tokens. Requests count backend attempts, including retries. The manifest keeps the counters under each winning split's `metrics` and sums them at the top level. Older receipts and checkpoints default missing usage counters to zero.
 
@@ -250,14 +315,14 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai -
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai --test worker multimodal_parquet_outputs
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai-http --test worker openai_ca_cert
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai-http --test worker run_split_reports_raised_rate_limit
-cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features lake --test worker lake_
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features lake --test worker -E 'test(lake::)'
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features lake,s3 --bin dist-worker job::s3_tests
 cargo tree --locked -p datafusion-dist --features ai
 cargo tree --locked -p datafusion-dist --features ai-http
 python3 -m unittest discover -s crates/dist/python -v
 ```
 
-With Ray and PyArrow installed locally, set `DIST_WORKER_E2E` to the built `dist-worker` executable and rerun the Python suite to exercise the actor pool and read back its committed Parquet output from four generated files. Set `DIST_WORKER_REPLAY_E2E` to a worker built with `ai` and install PyArrow to exercise both Ray replay modes with the mock inference backend. Set `DIST_WORKER_429_E2E` to a worker built with `ai-http` to exercise adaptive concurrency after a raised HTTP 429 in both Ray modes.
+With Ray and PyArrow installed locally, set `DIST_WORKER_E2E` to the built `dist-worker` executable and rerun the Python suite to exercise the actor pool and read back its committed Parquet output from four generated files. Set `DIST_WORKER_REPLAY_E2E` to a worker built with `ai` and install PyArrow to exercise both Ray replay modes with the mock inference backend. Set `DIST_WORKER_429_E2E` to a worker built with `ai-http` to exercise adaptive concurrency after a raised HTTP 429 in both Ray modes. Set `DIST_WORKER_LAKE_E2E` to a worker built with `lake` to exercise key-reordered Lance backfill with deletion vectors and partitioned Paimon replay.
 
 ## Distributed scheduler replay
 

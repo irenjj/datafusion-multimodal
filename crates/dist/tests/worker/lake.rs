@@ -27,8 +27,97 @@ use url::Url;
 
 use super::*;
 
+#[path = "lake/backfill.rs"]
+mod backfill_tests;
+#[path = "lake/bindings.rs"]
+mod bindings;
+
 const IDS: [i32; 5] = [42, 7, 81, 15, 9];
 const VISIBLE_IDS: [i32; 3] = [7, 9, 42];
+
+#[tokio::test]
+async fn lake_distributed_prepare_returns_a_fragment_inventory() -> Result<()> {
+    let dir = tempdir()?;
+    let dataset = dir.path().join("source.lance");
+    let baseline = fixture_with_deletions(&dataset, &dir.path().join("blob")).await?;
+    let stage = dir.path().join("stage");
+    run_local(&dataset, &stage, "SELECT id * 7 AS score FROM source", &[])?;
+    let job = prepare_backfill_job(&dataset, &stage, &dir.path().join("backfill.json"))?;
+    assert_eq!(job["schema"], "df-lance-backfill-job-v1");
+    assert_eq!(job["plan"]["payload"]["dataset_version"], baseline);
+    assert_eq!(job["units"].as_array().unwrap().len(), 2);
+    assert_eq!(job["winners"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        lance::Dataset::open(dataset.to_str().unwrap())
+            .await?
+            .version_id(),
+        baseline
+    );
+    Ok(())
+}
+
+fn prepare_backfill_job(dataset: &Path, stage: &Path, job: &Path) -> Result<Value> {
+    successful(prepare_backfill_command(dataset, stage, job).output()?);
+    Ok(serde_json::from_slice(&fs::read(job)?)?)
+}
+
+fn prepare_backfill_command(dataset: &Path, stage: &Path, job: &Path) -> Command {
+    let mut command = worker();
+    command
+        .args(["prepare-lance-backfill", "--dataset"])
+        .arg(dataset)
+        .arg("--stage-output-root")
+        .arg(stage)
+        .arg("--out")
+        .arg(job);
+    command
+}
+
+#[test]
+fn lake_index_cli_validates_fts_options_before_opening_storage() -> Result<()> {
+    let output = worker()
+        .args([
+            "build-lance-index",
+            "--dataset",
+            "/unused",
+            "--column",
+            "text",
+            "--kind",
+            "fts",
+            "--metric",
+            "cosine",
+        ])
+        .output()?;
+    assert_failure(
+        &output,
+        "--metric and --num-partitions apply only to vector indexes",
+    );
+    Ok(())
+}
+
+#[test]
+fn paimon_s3_binding_fails_closed_before_registering_storage() -> Result<()> {
+    let output = worker()
+        .args([
+            "plan",
+            "--out",
+            "/unused",
+            "--sql",
+            "SELECT id FROM t",
+            "--paimon-table",
+            "t=s3://fixture/table",
+        ])
+        .env("AWS_ENDPOINT", "http://private.example:8999")
+        .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
+        .output()?;
+    assert_failure(
+        &output,
+        "Paimon table bindings currently require a local path",
+    );
+    let detail = String::from_utf8_lossy(&output.stderr);
+    assert!(!detail.contains("private.example") && !detail.contains("fixture-secret"));
+    Ok(())
+}
 
 async fn fixture(path: &Path, external: &Path) -> Result<()> {
     let mut blobs = BlobArrayBuilder::new(IDS.len());
@@ -65,6 +154,10 @@ async fn fixture(path: &Path, external: &Path) -> Result<()> {
 
 async fn fixture_with_deletions(path: &Path, external: &Path) -> Result<u64> {
     fixture(path, external).await?;
+    add_fixture_deletions(path).await
+}
+
+async fn add_fixture_deletions(path: &Path) -> Result<u64> {
     let table = Table::open(path.to_str().unwrap()).await?;
     let mut updated_fragments = Vec::new();
     for (fragment, offset) in table.get_fragments().into_iter().zip([2, 0]) {
@@ -256,6 +349,11 @@ async fn assert_dv_backfill(keyed: bool) -> Result<()> {
         }),
     );
     assert_failure(&backfill(&dataset, &older)?, "snapshot is stale");
+    assert_failure(
+        &prepare_backfill_command(&dataset, &older, &dir.path().join("stale.json"))
+            .output()?,
+        "snapshot is stale",
+    );
     Ok(())
 }
 
@@ -405,6 +503,11 @@ async fn lake_dv_backfill_rejects_dlq() -> Result<()> {
     )?;
     assert_eq!(manifest["dlq_rows"], 1);
     assert_failure(&backfill(&dataset, &output)?, "zero DLQ rows");
+    assert_failure(
+        &prepare_backfill_command(&dataset, &output, &dir.path().join("dlq.json"))
+            .output()?,
+        "zero DLQ rows",
+    );
     assert_eq!(
         lance::Dataset::open(dataset.to_str().unwrap())
             .await?
@@ -567,6 +670,17 @@ async fn lake_replay_output_cannot_be_used_for_backfill() -> Result<()> {
     assert_failure(
         &backfill(&dataset, &replayed)?,
         "requires Lake split provenance",
+    );
+    assert_failure(
+        &prepare_backfill_command(&dataset, &replayed, &dir.path().join("replayed.json"))
+            .output()?,
+        "requires Lake split provenance",
+    );
+    assert_eq!(
+        lance::Dataset::open(dataset.to_str().unwrap())
+            .await?
+            .version_id(),
+        1
     );
     Ok(())
 }

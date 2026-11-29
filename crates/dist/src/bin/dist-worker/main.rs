@@ -43,8 +43,12 @@ fn usage() -> String {
     let usage = USAGE.to_owned();
     #[cfg(feature = "lake")]
     let usage = usage
-        + "\nplan and run-local also accept repeatable --lance-table name=PATH_OR_URI"
-        + "\ndist-worker backfill-lance --dataset PATH_OR_URI --stage-output-root ROOT";
+        + "\nplan and run-local also accept repeatable --lance-table name=PATH_OR_URI and --paimon-table name=PATH_OR_URI"
+        + "\ndist-worker backfill-lance --dataset PATH_OR_URI --stage-output-root ROOT"
+        + "\ndist-worker prepare-lance-backfill --dataset PATH_OR_URI --stage-output-root ROOT --out JOB"
+        + "\ndist-worker write-lance-backfill-unit --job JOB --fragment-id N --attempt-id N"
+        + "\ndist-worker finalize-lance-backfill --job JOB [--receipts FILE|-]"
+        + "\ndist-worker build-lance-index --dataset PATH_OR_URI --column COL --kind vector|fts [--num-partitions N] [--metric l2|cosine|dot] [--name NAME]";
     usage
 }
 
@@ -234,8 +238,109 @@ async fn run(command: &str, args: Result<Arguments>) -> Result<()> {
                 &serde_json::json!({"dataset_version": version}),
             )
         }
+        #[cfg(feature = "lake")]
+        "prepare-lance-backfill" => {
+            let dataset = args.required("--dataset")?;
+            let root = args.required("--stage-output-root")?;
+            let path = args.required("--out")?;
+            args.finish()?;
+            let job = job::prepare_lance_backfill(&dataset, &root).await?;
+            write_json(File::create(path)?, &job)
+        }
+        #[cfg(feature = "lake")]
+        "write-lance-backfill-unit" => {
+            let path = args.required("--job")?;
+            let fragment = args.number("--fragment-id", None)?;
+            let attempt = args.number("--attempt-id", None)?;
+            args.finish()?;
+            let job = read_json(BufReader::new(File::open(path)?))?;
+            let receipt = job::write_lance_backfill_unit(&job, fragment, attempt).await?;
+            write_json(io::stdout().lock(), &receipt)
+        }
+        #[cfg(feature = "lake")]
+        "finalize-lance-backfill" => {
+            let path = args.required("--job")?;
+            let receipts = args.flag("--receipts")?;
+            args.finish()?;
+            let job = read_json(BufReader::new(File::open(path)?))?;
+            let receipts: Vec<_> = match receipts.as_deref() {
+                Some(path) if path != "-" => {
+                    read_json(BufReader::new(File::open(path)?))?
+                }
+                _ => read_json(io::stdin().lock())?,
+            };
+            let version = job::finalize_lance_backfill(&job, &receipts).await?;
+            write_json(
+                io::stdout().lock(),
+                &serde_json::json!({"dataset_version": version}),
+            )
+        }
+        #[cfg(feature = "lake")]
+        "build-lance-index" => {
+            use datafusion_dist::LanceIndexKind;
+
+            let dataset = args.required("--dataset")?;
+            let column = args.required("--column")?;
+            let kind = args.required("--kind")?;
+            let num_partitions = args.flag("--num-partitions")?;
+            let metric = args.flag("--metric")?;
+            let name = args.flag("--name")?;
+            args.finish()?;
+            if column.trim().is_empty() {
+                return plan_err!("--column cannot be empty");
+            }
+            if name.as_ref().is_some_and(|name| {
+                name.trim().is_empty() || name.starts_with("__lance_")
+            }) {
+                return plan_err!("Invalid --name for a Lance index");
+            }
+            let kind = match kind.as_str() {
+                "vector" => {
+                    let metric = metric.as_deref().unwrap_or("l2");
+                    if !matches!(metric, "l2" | "cosine" | "dot") {
+                        return plan_err!("--metric must be l2, cosine, or dot");
+                    }
+                    let num_partitions = num_partitions
+                        .as_deref()
+                        .unwrap_or("1")
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| {
+                            plan_datafusion_err!(
+                                "--num-partitions must be a positive u32"
+                            )
+                        })?;
+                    LanceIndexKind::Vector {
+                        num_partitions,
+                        metric,
+                    }
+                }
+                "fts" if metric.is_none() && num_partitions.is_none() => {
+                    LanceIndexKind::Fts
+                }
+                "fts" => {
+                    return plan_err!(
+                        "--metric and --num-partitions apply only to vector indexes"
+                    );
+                }
+                _ => return plan_err!("--kind must be vector or fts"),
+            };
+            let (version, name) =
+                job::build_lance_index(&dataset, &column, kind, name.as_deref()).await?;
+            write_json(
+                io::stdout().lock(),
+                &serde_json::json!({"dataset_version": version, "index_name": name}),
+            )
+        }
         #[cfg(not(feature = "lake"))]
-        "backfill-lance" => plan_err!("backfill-lance requires the lake feature"),
+        "backfill-lance"
+        | "prepare-lance-backfill"
+        | "write-lance-backfill-unit"
+        | "finalize-lance-backfill"
+        | "build-lance-index" => {
+            plan_err!("{command} requires the lake feature")
+        }
         "run-local" => {
             let options = args.planning()?;
             if options.output_root.is_none() {
@@ -367,18 +472,14 @@ impl Arguments {
         let stage_tables = self.0.remove("--stage-table").unwrap_or_default();
         let stage_dlq_tables = self.0.remove("--stage-dlq-table").unwrap_or_default();
         let lance_tables = self.0.remove("--lance-table").unwrap_or_default();
+        let paimon_tables = self.0.remove("--paimon-table").unwrap_or_default();
         #[cfg(not(feature = "lake"))]
         if !lance_tables.is_empty() {
             return plan_err!("--lance-table requires the lake feature");
         }
-        if tables.is_empty()
-            && stage_tables.is_empty()
-            && stage_dlq_tables.is_empty()
-            && lance_tables.is_empty()
-        {
-            return plan_err!(
-                "--table is required (or use --stage-table, --stage-dlq-table, or --lance-table)"
-            );
+        #[cfg(not(feature = "lake"))]
+        if !paimon_tables.is_empty() {
+            return plan_err!("--paimon-table requires the lake feature");
         }
         Ok(PlanningOptions {
             sql,
@@ -387,6 +488,8 @@ impl Arguments {
             stage_dlq_tables,
             #[cfg(feature = "lake")]
             lance_tables,
+            #[cfg(feature = "lake")]
+            paimon_tables,
             sink: SinkOptions {
                 row_key: self.flag("--row-key")?,
             },

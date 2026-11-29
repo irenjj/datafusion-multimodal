@@ -152,13 +152,14 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
               ray_address=None, concurrency=4, timeout=60.0, max_attempts=3,
               execution_mode=None, pool_size=None, max_global_inflight=None,
               splits_per_minute=None, secrets=None, secrets_file=None,
-              stage_tables=None, stage_dlq_tables=None, lance_tables=None,
+              stage_tables=None, stage_dlq_tables=None, lance_tables=None, paimon_tables=None,
               max_rpm=None, max_tpm=None, adaptive_concurrency=False,
               adaptive_cooldown=None, adaptive_increase_every=None) -> StageResult:
     """Plan, run and finalize a stage through the Ray driver CLI.
 
     Table bindings are mappings of names to locations or iterables of
-    ``name=path`` strings. Supply at least one binding across the four table types.
+    ``name=path`` strings. Supply at least one binding. Paimon tables require
+    a local path or file URI that every worker can read.
     The default execution mode is actor. ``pool_size`` applies only to actors.
     ``max_rpm`` and ``max_tpm`` are soft budgets for the coordinator. Enable
     ``adaptive_concurrency`` to tune dispatch on worker feedback. The returned
@@ -181,7 +182,7 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
     ray_driver._validate_scheduler("actor" if execution_mode is None else execution_mode,
                                    pool_size, limiter)
     bindings = list(ray_driver._table_bindings(
-        tables, stage_tables, stage_dlq_tables, lance_tables,
+        tables, stage_tables, stage_dlq_tables, lance_tables, paimon_tables,
     ))
     if secrets is not None and secrets_file is not None:
         raise ValueError("secrets and secrets_file are mutually exclusive")
@@ -255,7 +256,8 @@ def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_
     ))
     if execution_mode is None:
         execution_mode = "actor" if any(value is not None for value in (ray_address, pool_size, limiter)) else "local"
-    ray_driver._validate_scheduler(execution_mode, pool_size, limiter, replay=True, ray_address=ray_address)
+    ray_driver._validate_scheduler(execution_mode, pool_size, limiter,
+                                   allow_local=True, ray_address=ray_address)
     base = _location(base_output_root)
     root = _location(output_root)
     if isinstance(base, Path):
@@ -321,6 +323,84 @@ def gc_stage(output_root, dry_run=False, worker="dist-worker"):
     with tempfile.TemporaryDirectory(prefix="dist-gc-") as directory:
         executable = ray_driver._worker_executable(worker, directory, payload)
         return ray_driver._invoke(executable, args, payload=payload)
+
+
+def backfill_lance(dataset, stage_output_root, *, worker="dist-worker",
+                   execution_mode="local", concurrency=4, pool_size=None, ray_address=None,
+                   timeout=60.0, max_attempts=3, secrets=None, secrets_file=None) -> int:
+    """Publish a Lance backfill from a complete stage and return the new version.
+
+    Use local subprocesses, Ray actors, or Ray tasks. Timeout and retries apply
+    to each fragment attempt. All workers need access to both locations.
+    """
+    if __package__:
+        from . import ray_driver
+    else:
+        import ray_driver
+
+    ray_driver._validate_ray_address(ray_address)
+    ray_driver._validate_dispatch(timeout, concurrency, max_attempts)
+    ray_driver._validate_scheduler(execution_mode, pool_size, None, allow_local=True,
+                                   ray_address=ray_address)
+    payload = _worker_payload(ray_driver, secrets, secrets_file)
+    command = [
+        sys.executable, "-B", str(Path(ray_driver.__file__).resolve()),
+        f"--worker={os.fspath(worker)}", f"--backfill-dataset={_uri(_location(dataset))}",
+        f"--output-root={_uri(_location(stage_output_root))}",
+        f"--execution-mode={execution_mode}", f"--concurrency={concurrency}",
+        f"--timeout={timeout}", f"--max-attempts={max_attempts}", "--secrets-stdin",
+    ]
+    command.extend(f"{flag}={value}" for flag, value in (
+        ("--ray-address", ray_address), ("--pool-size", pool_size),
+    ) if value is not None)
+    result = subprocess.run(command, input=json.dumps(payload), capture_output=True,
+                            text=True, errors="replace", check=False)
+    if result.returncode:
+        detail = ray_driver._redact(result.stderr, {**ray_driver._inherited_payload(), **payload})
+        raise RuntimeError(f"Lance backfill driver exited {result.returncode}: {detail.strip()}")
+    return _count(_decode_manifest(result.stdout), "dataset_version")
+
+
+def build_lance_index(dataset, column, *, kind, num_partitions=None, metric=None, name=None,
+                      worker="dist-worker", secrets=None, secrets_file=None) -> dict:
+    """Create an IVF-Flat vector or BM25 full-text index on a Lance column."""
+    if __package__:
+        from . import ray_driver
+    else:
+        import ray_driver
+
+    if not isinstance(column, str) or not column.strip():
+        raise ValueError("column must be nonempty")
+    if kind not in ("vector", "fts"):
+        raise ValueError("kind must be vector or fts")
+    if kind == "fts" and (metric is not None or num_partitions is not None):
+        raise ValueError("metric and num_partitions apply only to vector indexes")
+    if metric is not None and metric not in ("l2", "cosine", "dot"):
+        raise ValueError("metric must be l2, cosine, or dot")
+    if num_partitions is not None and (type(num_partitions) is not int or not 0 < num_partitions <= 0xFFFFFFFF):
+        raise ValueError("num_partitions must be a positive u32")
+    if name is not None and (not isinstance(name, str) or not name.strip() or name.startswith("__lance_")):
+        raise ValueError("Invalid Lance index name")
+    payload = _worker_payload(ray_driver, secrets, secrets_file)
+    args = ["build-lance-index", "--dataset", _uri(_location(dataset)),
+            "--column", column, "--kind", kind]
+    for flag, value in (("--num-partitions", num_partitions), ("--metric", metric), ("--name", name)):
+        if value is not None:
+            args.extend((flag, str(value)))
+    with tempfile.TemporaryDirectory(prefix="dist-index-") as directory:
+        payload = {**ray_driver._inherited_payload(), **payload}
+        executable = ray_driver._worker_executable(worker, directory, payload)
+        return ray_driver._invoke(executable, args, payload=payload)
+
+
+def _worker_payload(ray_driver, secrets, secrets_file):
+    if secrets is not None and secrets_file is not None:
+        raise ValueError("secrets and secrets_file are mutually exclusive")
+    if secrets is not None:
+        return ray_driver._validate_payload(secrets)
+    if secrets_file is not None:
+        return ray_driver._read_secrets_file(secrets_file)
+    return ray_driver._inherited_payload()
 
 
 @dataclass(frozen=True)

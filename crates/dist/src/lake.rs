@@ -29,9 +29,15 @@ use crate::{
 };
 
 mod backfill;
+mod index;
+mod storage_error;
 
-pub use backfill::backfill_lance;
 pub(crate) use backfill::backfill_order;
+pub use backfill::{
+    LanceBackfillJob, backfill_lance, finalize_lance_backfill, prepare_lance_backfill,
+    write_lance_backfill_unit,
+};
+pub use index::{LanceIndexKind, build_lance_index};
 
 impl DistCodecs {
     /// Register the Lake scan and split codecs for both planning and execution.

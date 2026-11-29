@@ -6,19 +6,30 @@ use std::collections::BTreeSet;
 use std::io::{self, BufRead};
 
 use datafusion::common::{Result, exec_datafusion_err, plan_datafusion_err, plan_err};
+#[cfg(feature = "lake")]
+use datafusion_dist::LanceBackfillJob;
 use datafusion_dist::{
     LeaseConfig, LocalWorker, ParquetSplitSink, PreparedStage, ReplaySummary,
     SplitMetrics, StageManifest,
 };
+#[cfg(feature = "lake")]
+use datafusion_lake::backfill::BackfillReceipt;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "lake")]
+use super::job;
 use super::replay::{ReplayOptions, lease_config};
-use super::{AttemptReceipt, FailureDetails, StageJob, run_attempt, write_json};
+use super::{
+    AttemptReceipt, FailureDetails, PlanningOptions, StageJob, run_attempt, write_json,
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Ping,
+    Plan {
+        options: Box<PlanningOptions>,
+    },
     LoadJob {
         job_id: String,
         job: Box<StageJob>,
@@ -41,6 +52,28 @@ enum Request {
         timeout_secs: Option<f64>,
         max_attempts: Option<u32>,
     },
+    #[cfg(feature = "lake")]
+    PrepareLanceBackfill {
+        dataset: String,
+        stage_output_root: String,
+    },
+    #[cfg(feature = "lake")]
+    LoadLanceBackfillJob {
+        job_id: String,
+        job: Box<LanceBackfillJob>,
+    },
+    #[cfg(feature = "lake")]
+    WriteLanceBackfillUnit {
+        job_id: Option<String>,
+        job: Option<Box<LanceBackfillJob>>,
+        fragment_id: u32,
+        attempt_id: u32,
+    },
+    #[cfg(feature = "lake")]
+    FinalizeLanceBackfill {
+        job: Box<LanceBackfillJob>,
+        receipts: Vec<BackfillReceipt>,
+    },
     Shutdown,
 }
 
@@ -61,10 +94,21 @@ struct Failure {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Response {
-    Pong { protocol: &'static str },
+    Pong {
+        protocol: &'static str,
+    },
+    StageJob(Box<StageJob>),
     Receipt(AttemptReceipt),
     Manifest(StageManifest),
     Replay(Box<ReplaySummary>),
+    #[cfg(feature = "lake")]
+    BackfillJob(Box<LanceBackfillJob>),
+    #[cfg(feature = "lake")]
+    BackfillReceipt(Box<BackfillReceipt>),
+    #[cfg(feature = "lake")]
+    DatasetVersion {
+        dataset_version: u64,
+    },
     Ack,
 }
 
@@ -116,6 +160,8 @@ impl LoadedJob {
 #[derive(Default)]
 struct Server {
     loaded: Option<LoadedJob>,
+    #[cfg(feature = "lake")]
+    backfill: Option<(String, Box<LanceBackfillJob>)>,
 }
 
 impl Server {
@@ -135,6 +181,9 @@ impl Server {
             Request::Ping => Ok(Response::Pong {
                 protocol: "df-worker-serve-v1",
             }),
+            Request::Plan { options } => Ok(Response::StageJob(Box::new(
+                StageJob::plan(*options).await?,
+            ))),
             Request::LoadJob {
                 job_id,
                 job,
@@ -185,6 +234,54 @@ impl Server {
                     max_attempts.unwrap_or_else(|| LeaseConfig::default().max_attempts),
                 )?;
                 Ok(Response::Replay(Box::new(options.run(config).await?)))
+            }
+            #[cfg(feature = "lake")]
+            Request::PrepareLanceBackfill {
+                dataset,
+                stage_output_root,
+            } => Ok(Response::BackfillJob(Box::new(
+                job::prepare_lance_backfill(&dataset, &stage_output_root).await?,
+            ))),
+            #[cfg(feature = "lake")]
+            Request::LoadLanceBackfillJob { job_id, job } => {
+                if self.backfill.is_some() {
+                    return plan_err!("A Lance backfill job is already loaded");
+                }
+                if job_id.trim().is_empty() {
+                    return plan_err!("job_id cannot be empty");
+                }
+                self.backfill = Some((job_id, job));
+                Ok(Response::Ack)
+            }
+            #[cfg(feature = "lake")]
+            Request::WriteLanceBackfillUnit {
+                job_id,
+                job,
+                fragment_id,
+                attempt_id,
+            } => {
+                let job = match (job_id, job.as_deref()) {
+                    (None, Some(job)) => job,
+                    (Some(id), None) => self
+                        .backfill
+                        .as_ref()
+                        .filter(|(loaded, _)| *loaded == id)
+                        .map(|(_, job)| job.as_ref())
+                        .ok_or_else(|| {
+                            plan_datafusion_err!("No Lance backfill loaded for job_id")
+                        })?,
+                    _ => return plan_err!("Supply exactly one of job or job_id"),
+                };
+                Ok(Response::BackfillReceipt(Box::new(
+                    job::write_lance_backfill_unit(job, fragment_id, attempt_id).await?,
+                )))
+            }
+            #[cfg(feature = "lake")]
+            Request::FinalizeLanceBackfill { job, receipts } => {
+                Ok(Response::DatasetVersion {
+                    dataset_version: job::finalize_lance_backfill(&job, &receipts)
+                        .await?,
+                })
             }
             Request::Shutdown => Ok(Response::Ack),
         }
