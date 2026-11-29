@@ -39,6 +39,9 @@ class StageResult:
     llm_usage_by_provider: Mapping[str, Mapping[str, int]]
     _data: tuple[str, ...] = field(repr=False)
     _dlq: tuple[str, ...] = field(repr=False)
+    rate_limit_stats: Mapping[str, int] = field(
+        default_factory=lambda: MappingProxyType({}), compare=False,
+    )
 
     @classmethod
     def from_manifest(cls, path_or_uri):
@@ -121,6 +124,7 @@ class StageResult:
             raise ValueError("Manifest row totals do not match the winning splits")
         by_code = _object(manifest, "dlq_by_code")
         usage = _object(manifest, "llm_usage_by_provider", default={})
+        rate_limit_stats = _object(manifest, "rate_limit_stats", default={})
         return cls(
             plan_fingerprint=fingerprint,
             output_rows=data_rows,
@@ -138,6 +142,9 @@ class StageResult:
             }),
             _data=tuple(data),
             _dlq=tuple(dlq),
+            rate_limit_stats=MappingProxyType({
+                name: _count(rate_limit_stats, name) for name in rate_limit_stats
+            }),
         )
 
 
@@ -145,12 +152,17 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
               ray_address=None, concurrency=4, timeout=60.0, max_attempts=3,
               execution_mode=None, pool_size=None, max_global_inflight=None,
               splits_per_minute=None, secrets=None, secrets_file=None,
-              stage_tables=None, stage_dlq_tables=None, lance_tables=None) -> StageResult:
+              stage_tables=None, stage_dlq_tables=None, lance_tables=None,
+              max_rpm=None, max_tpm=None, adaptive_concurrency=False,
+              adaptive_cooldown=None, adaptive_increase_every=None) -> StageResult:
     """Plan, run and finalize a stage through the Ray driver CLI.
 
     Table bindings are mappings of names to locations or iterables of
     ``name=path`` strings. Supply at least one binding across the four table types.
     The default execution mode is actor. ``pool_size`` applies only to actors.
+    ``max_rpm`` and ``max_tpm`` are soft budgets for the coordinator. Enable
+    ``adaptive_concurrency`` to tune dispatch on worker feedback. The returned
+    result includes this driver's ``rate_limit_stats`` when these features run.
     ``timeout`` is the per-attempt timeout in seconds. Supply worker environment
     variables through ``secrets`` (JSON sent on stdin) or a regular
     ``secrets_file`` with mode 0600.
@@ -162,8 +174,12 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
 
     ray_driver._validate_ray_address(ray_address)
     ray_driver._validate_dispatch(timeout, concurrency, max_attempts)
+    limiter, rate_flags = _rate_limit_args(
+        ray_driver, max_global_inflight, splits_per_minute, max_rpm, max_tpm,
+        adaptive_concurrency, adaptive_cooldown, adaptive_increase_every,
+    )
     ray_driver._validate_scheduler("actor" if execution_mode is None else execution_mode,
-                                   pool_size, max_global_inflight, splits_per_minute)
+                                   pool_size, limiter)
     bindings = list(ray_driver._table_bindings(
         tables, stage_tables, stage_dlq_tables, lance_tables,
     ))
@@ -196,9 +212,8 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
         command.extend(f"{flag}={value}" for flag, value in (
             ("--row-key", row_key), ("--ray-address", ray_address),
             ("--execution-mode", execution_mode), ("--pool-size", pool_size),
-            ("--max-global-inflight", max_global_inflight),
-            ("--max-splits-per-minute", splits_per_minute),
         ) if value is not None)
+        command.extend(rate_flags)
         command.extend(secret_flags)
         result = subprocess.run(command, input=secret_input, capture_output=True,
                                 text=True, errors="replace", check=False)
@@ -213,13 +228,16 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
 def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_table=None,
                worker="dist-worker", execution_mode=None, ray_address=None,
                concurrency=4, pool_size=None, batch_size=8192, timeout=60.0,
-               max_attempts=3, secrets=None) -> StageResult:
+               max_attempts=3, secrets=None, max_global_inflight=None,
+               splits_per_minute=None, max_rpm=None, max_tpm=None,
+               adaptive_concurrency=False, adaptive_cooldown=None,
+               adaptive_increase_every=None) -> StageResult:
     """Replay failed keys and load the merged stage using the regular manifest layout.
 
     Bind the replay SQL's source to one Parquet location in ``tables``, or pass a
     ``name=path`` string in ``stage_table``. Secrets are sent as worker environment
-    settings over stdin. With a Ray address or pool size the default mode is actor,
-    otherwise it is local.
+    settings over stdin. A Ray address, pool size or coordinator limits select
+    actor mode by default. With none of these options, replay runs locally.
     """
     if __package__:
         from . import ray_driver
@@ -227,11 +245,17 @@ def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_
         import ray_driver
 
     ray_driver._validate_ray_address(ray_address)
+    ray_driver._validate_dispatch(timeout, concurrency, max_attempts)
+    limiter, rate_flags = _rate_limit_args(
+        ray_driver, max_global_inflight, splits_per_minute, max_rpm, max_tpm,
+        adaptive_concurrency, adaptive_cooldown, adaptive_increase_every,
+    )
     bindings = list(ray_driver._table_bindings(
         tables, [stage_table] if stage_table is not None else None, required=False,
     ))
     if execution_mode is None:
-        execution_mode = "actor" if ray_address is not None or pool_size is not None else "local"
+        execution_mode = "actor" if any(value is not None for value in (ray_address, pool_size, limiter)) else "local"
+    ray_driver._validate_scheduler(execution_mode, pool_size, limiter, replay=True, ray_address=ray_address)
     base = _location(base_output_root)
     root = _location(output_root)
     if isinstance(base, Path):
@@ -249,6 +273,7 @@ def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_
     for flag, value in (("ray-address", ray_address), ("pool-size", pool_size)):
         if value is not None:
             command.append(f"--{flag}={value}")
+    command.extend(rate_flags)
     payload = {}
     if secrets is not None:
         payload = ray_driver._validate_payload(dict(secrets))
@@ -261,6 +286,41 @@ def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_
         detail = ray_driver._redact(result.stderr, {**ray_driver._inherited_payload(), **payload})
         raise RuntimeError(f"Replay driver exited {result.returncode}: {detail.strip()}")
     return StageResult._from_document(_decode_manifest(result.stdout), root)
+
+
+def _rate_limit_args(ray_driver, max_global_inflight, splits_per_minute, max_rpm, max_tpm,
+                     adaptive_concurrency, adaptive_cooldown, adaptive_increase_every):
+    limiter = ray_driver._rate_limiter(
+        max_global_inflight, splits_per_minute, max_rpm=max_rpm, max_tpm=max_tpm,
+        adaptive_concurrency=adaptive_concurrency, adaptive_cooldown=adaptive_cooldown,
+        adaptive_increase_every=adaptive_increase_every,
+    )
+    flags = [f"--{name}={value}" for name, value in (
+        ("max-global-inflight", max_global_inflight), ("max-splits-per-minute", splits_per_minute),
+        ("max-rpm", max_rpm), ("max-tpm", max_tpm), ("adaptive-cooldown", adaptive_cooldown),
+        ("adaptive-increase-every", adaptive_increase_every),
+    ) if value is not None]
+    if adaptive_concurrency:
+        flags.append("--adaptive-concurrency")
+    return limiter, flags
+
+
+def gc_stage(output_root, dry_run=False, worker="dist-worker"):
+    """Validate a published stage and report or remove its orphan attempt files."""
+    if __package__:
+        from . import ray_driver
+    else:
+        import ray_driver
+
+    if type(dry_run) is not bool:
+        raise ValueError("dry_run must be a boolean")
+    args = ["gc-stage", "--output-root", _uri(_location(output_root))]
+    if dry_run:
+        args.append("--dry-run")
+    payload = ray_driver._inherited_payload()
+    with tempfile.TemporaryDirectory(prefix="dist-gc-") as directory:
+        executable = ray_driver._worker_executable(worker, directory, payload)
+        return ray_driver._invoke(executable, args, payload=payload)
 
 
 @dataclass(frozen=True)

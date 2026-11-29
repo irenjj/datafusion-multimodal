@@ -33,7 +33,11 @@ class _ProtocolError(RuntimeError):
 
 
 class _CommandError(RuntimeError):
-    pass
+    def __init__(self, message, *, code=None, metrics=None, dlq_by_code=None):
+        super().__init__(message)
+        self.code = code
+        self.metrics = metrics
+        self.dlq_by_code = dlq_by_code
 
 
 class ServeProcess:
@@ -83,10 +87,13 @@ class ServeProcess:
             if reply.get("ok") is True and "result" in reply:
                 return reply["result"]
             if reply.get("ok") is False and isinstance(reply.get("error"), dict):
-                message = reply["error"].get("message")
+                error = reply["error"]
+                message = error.get("message")
                 if isinstance(message, str):
                     detail = self._redact(message, self._payload)
-                    raise _CommandError(f"dist-worker serve {command}: {detail}")
+                    raise _CommandError(f"dist-worker serve {command}: {detail}",
+                                        code=error.get("code"), metrics=error.get("metrics"),
+                                        dlq_by_code=error.get("dlq_by_code"))
         raise _ProtocolError("invalid reply envelope")
 
     async def request(self, command, *, timeout=None, **fields):
@@ -214,13 +221,14 @@ class DistWorkerActor:
 class RayActorExecutor:
     """Dispatch at most one attempt per actor and confirm revocation before reuse."""
 
-    def __init__(self, ray, worker, timeout, create_actor, wait_ready):
+    def __init__(self, ray, worker, timeout, create_actor, wait_ready, *, observe_attempts=False):
         self.job_id = uuid4().hex
         self._ray = ray
         self._wait_ready = wait_ready
         self._timeout = timeout
         self._worker = worker
         self._create_actor = create_actor
+        self._observe_attempts = observe_attempts
         self._job = None
         self._payload = ray.put(worker.payload)
         self._tickets = itertools.count()
@@ -285,6 +293,14 @@ class RayActorExecutor:
             # Prefer an already healthy daemon to this actor's next cold start.
             self._idle.append(actor)
         del self._active[handle]
+        if self._observe_attempts:
+            # Revocation can race a finished receipt. It reports usage but cannot publish.
+            try:
+                return self._ray.get(handle, timeout=0)
+            except self._ray.exceptions.RayTaskError as error:
+                return error
+            except self._ray.exceptions.RayError:
+                pass
 
     def close(self):
         try:

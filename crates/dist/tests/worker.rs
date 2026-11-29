@@ -30,6 +30,9 @@ mod serve;
 #[path = "worker/replay.rs"]
 mod replay;
 
+#[path = "worker/gc.rs"]
+mod gc;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn worker() -> Command {

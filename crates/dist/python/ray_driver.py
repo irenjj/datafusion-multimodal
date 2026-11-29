@@ -22,16 +22,22 @@ from threading import Event
 import time
 from urllib.parse import unquote, urlsplit
 
+if __package__:
+    from .rate_limiter import GlobalRateLimiter, _positive_int
+else:
+    from rate_limiter import GlobalRateLimiter, _positive_int
+
 
 _AWS_ENV = {
     "AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3",
-    "AWS_ALLOW_HTTP", "AWS_VIRTUAL_HOSTED_STYLE_REQUEST",
+    "AWS_ALLOW_HTTP", "AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "AWS_COPY_IF_NOT_EXISTS",
     "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_BUCKET",
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
     "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_AUTHORIZATION_TOKEN",
     "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
 }
 _WORKER_ENV = _AWS_ENV | {
+    "DF_DIST_S3_CREATE_COPY_MAX_BYTES",
     "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_CA_CERT_FILE", "OPENAI_CA_CERT_PEM",
     "DF_DIST_LLM_PROVIDERS", "DF_DIST_LLM_PROVIDER", "DF_DIST_LLM_BACKEND",
 }
@@ -45,6 +51,31 @@ class _Attempt:
     tries: int
     deadline: float
 
+    @property
+    def key(self):
+        return self.split_id, self.attempt_id
+
+
+class _AttemptError(RuntimeError):
+    def __init__(self, message, *, code=None, metrics=None, dlq_by_code=None):
+        super().__init__(message)
+        self.code = code
+        self.metrics = metrics
+        self.dlq_by_code = dlq_by_code
+
+
+def _attempt_error(message, details):
+    if not isinstance(details, Mapping):
+        return RuntimeError(message)
+    return _AttemptError(message, code=details.get("code"), metrics=details.get("metrics"),
+                         dlq_by_code=details.get("dlq_by_code"))
+
+
+def _receipt_artifact(receipt, attempt):
+    artifact = receipt.get("artifact") if isinstance(receipt, Mapping) else None
+    if isinstance(artifact, Mapping) and (artifact.get("split_id"), artifact.get("attempt_id")) == attempt.key:
+        return artifact
+
 
 def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
           max_attempts=3, clock=time.monotonic, rate_limiter=None,
@@ -56,6 +87,9 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
     that the attempt stopped or raise. Only the driver can publish a receipt.
     """
     _validate_dispatch(timeout, concurrency, max_attempts)
+    observes_attempts = rate_limiter is not None and rate_limiter.observes_attempts
+    if rate_limiter is not None:
+        rate_limiter.set_concurrency(concurrency)
 
     job = worker.plan()
     pending = deque(
@@ -72,10 +106,16 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
     if wait_for_dispatch is None:
         wait_for_dispatch = Event().wait
 
-    def retire(handle):
-        del active[handle]
+    def retire(handle, receipt=None, error=None, *, success=False):
+        attempt = active.pop(handle)
         if rate_limiter is not None:
-            rate_limiter.release()
+            artifact = _receipt_artifact(receipt, attempt)
+            rate_limiter.release(
+                attempt.key,
+                metrics=receipt.get("metrics") if artifact is not None else getattr(error, "metrics", None),
+                dlq_by_code=artifact.get("dlq_by_code") if artifact is not None else getattr(error, "dlq_by_code", None),
+                error_code=getattr(error, "code", None), success=success,
+            )
 
     def retry(attempt, error):
         if attempt.tries >= max_attempts or attempt.attempt_id == 0xFFFFFFFF:
@@ -87,14 +127,15 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
     try:
         while pending or active:
             while pending and len(active) < concurrency:
-                if rate_limiter is not None and not rate_limiter.try_acquire():
+                split_id, attempt_id, tries = pending[0]
+                if rate_limiter is not None and not rate_limiter.try_acquire((split_id, attempt_id)):
                     break
-                split_id, attempt_id, tries = pending.popleft()
+                pending.popleft()
                 try:
                     handle = executor.submit(split_id, attempt_id)
                 except BaseException:
                     if rate_limiter is not None:
-                        rate_limiter.release()
+                        rate_limiter.release((split_id, attempt_id))
                     raise
                 active[handle] = _Attempt(split_id, attempt_id, tries, clock() + timeout)
 
@@ -112,32 +153,36 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
             now = clock()
             for handle in ready:
                 attempt = active.get(handle)
-                if attempt is None or attempt.deadline <= now:
+                if attempt is None:
+                    continue
+                expired = attempt.deadline <= now
+                if expired and not observes_attempts:
                     continue
                 try:
                     receipt = executor.result(handle)
                 except Exception as error:
                     executor.cancel(handle)
-                    retire(handle)
+                    retire(handle, error=error)
                     retry(attempt, error)
                     continue
-
-                retire(handle)
-                try:
-                    artifact = receipt["artifact"]
-                    if (artifact["split_id"], artifact["attempt_id"]) != (
-                        attempt.split_id, attempt.attempt_id
-                    ):
-                        raise ValueError("receipt does not match the active attempt")
-                except Exception as error:
-                    retry(attempt, error)
+                valid = _receipt_artifact(receipt, attempt) is not None
+                if expired:
+                    executor.cancel(handle)
+                retire(handle, receipt, success=valid and not expired)
+                if expired:
+                    retry(attempt, TimeoutError(f"attempt {attempt.attempt_id} expired"))
+                elif not valid:
+                    retry(attempt, ValueError("receipt does not match the active attempt"))
                 else:
                     worker.commit(receipt)
 
             for handle, attempt in tuple(active.items()):
                 if attempt.deadline <= now:
-                    executor.cancel(handle)
-                    retire(handle)
+                    outcome = executor.cancel(handle)
+                    if observes_attempts and isinstance(outcome, Exception):
+                        retire(handle, error=outcome)
+                    else:
+                        retire(handle, receipt=outcome if observes_attempts else None)
                     retry(attempt, TimeoutError(f"attempt {attempt.attempt_id} expired"))
     finally:
         for handle in tuple(active):
@@ -163,11 +208,14 @@ def _redact(detail, payload):
     return detail
 
 
-def _invoke(executable, args, *, payload, receipt=None, timeout=None):
+def _invoke(executable, args, *, payload, receipt=None, timeout=None, report_failure=False):
+    environment = {**os.environ, **payload}
+    if report_failure:
+        environment["DF_DIST_REPORT_ATTEMPT_FAILURE"] = "1"
     try:
         result = subprocess.run(
             [executable, *args],
-            env={**os.environ, **payload},
+            env=environment,
             input=None if receipt is None else json.dumps(receipt),
             capture_output=True,
             text=True,
@@ -179,7 +227,12 @@ def _invoke(executable, args, *, payload, receipt=None, timeout=None):
         raise TimeoutError(f"dist-worker {args[0]} timed out") from None
     if result.returncode:
         detail = _redact(result.stderr, payload)
-        raise RuntimeError(f"dist-worker {args[0]} exited {result.returncode}: {detail.strip()}")
+        message = f"dist-worker {args[0]} exited {result.returncode}: {detail.strip()}"
+        if args[0] == "run-split":
+            with suppress(ValueError, AttributeError):
+                failure = json.loads(result.stdout).get("error")
+                raise _attempt_error(message, failure)
+        raise RuntimeError(message)
     try:
         return json.loads(result.stdout) if result.stdout.strip() else None
     except ValueError:
@@ -305,7 +358,7 @@ class WorkerCli:
 class RayExecutor:
     """Run one child process per Ray task and return its small JSON receipt."""
 
-    def __init__(self, worker, timeout, address=None, *, confirm_stop=False):
+    def __init__(self, worker, timeout, address=None, *, confirm_stop=False, report_failure=False):
         ray = _connect_ray(address)
         self._ray = ray
         self._confirm_stop = confirm_stop
@@ -328,6 +381,7 @@ class RayExecutor:
                      "--attempt-id", str(attempt_id)],
                     timeout=timeout,
                     payload=payload,
+                    report_failure=report_failure,
                 )
 
         self._run_split = run_split
@@ -353,9 +407,9 @@ class RayExecutor:
         # The stateless task's subprocess timeout kills and reaps the child.
         # Wait for its completion before reissuing an inflight permit.
         try:
-            self._ray.get(handle, timeout=self._timeout)
-        except self._ray.exceptions.RayTaskError:
-            pass
+            return self._ray.get(handle, timeout=self._timeout)
+        except self._ray.exceptions.RayTaskError as error:
+            return error
         except self._ray.exceptions.RayError:
             with suppress(Exception):
                 self._ray.cancel(handle)
@@ -390,7 +444,7 @@ def _wait_ready(ray, handles, timeout):
     return ready
 
 
-def _actor_job(stack, worker, args):
+def _actor_job(stack, worker, args, *, observe_attempts=False):
     import worker_pool
 
     ray = _connect_ray(args.ray_address)
@@ -406,7 +460,9 @@ def _actor_job(stack, worker, args):
                 _worker_executable, _redact,
             )
 
-    executor = worker_pool.RayActorExecutor(ray, worker, args.timeout, WorkerActor, _wait_ready)
+    executor = worker_pool.RayActorExecutor(
+        ray, worker, args.timeout, WorkerActor, _wait_ready, observe_attempts=observe_attempts,
+    )
     stack.callback(executor.close)
     coordinator = worker_pool.ServeCoordinator(worker, executor.job_id)
     stack.callback(coordinator.close)
@@ -420,11 +476,6 @@ def _validate_ray_address(address):
         raise ValueError("Use a ray:// client address or submit a Ray Job to the HTTP dashboard")
 
 
-def _positive_int(value, flag):
-    if type(value) is not int or value < 1:
-        raise ValueError(f"{flag} must be a positive integer")
-
-
 def _validate_dispatch(timeout, concurrency, max_attempts):
     if type(timeout) not in (int, float) or not 0 < timeout <= sys.float_info.max:
         raise ValueError("--timeout must be positive and finite")
@@ -432,20 +483,23 @@ def _validate_dispatch(timeout, concurrency, max_attempts):
     _positive_int(max_attempts, "--max-attempts")
 
 
-def _validate_scheduler(execution_mode, pool_size, max_global_inflight, splits_per_minute):
+def _validate_scheduler(execution_mode, pool_size, limiter, *, replay=False, ray_address=None):
+    if execution_mode == "local" and replay:
+        if limiter is not None or pool_size is not None or ray_address is not None:
+            raise ValueError("Ray scheduling options require actor or task execution")
+        return
     if execution_mode not in ("actor", "task"):
         raise ValueError("--execution-mode must be actor or task")
     if pool_size is not None and execution_mode != "actor":
         raise ValueError("--pool-size applies only to actor mode")
-    for value, flag in (
-        (pool_size, "--pool-size"),
-        (max_global_inflight, "--max-global-inflight"),
-        (splits_per_minute, "--max-splits-per-minute"),
-    ):
-        if value is not None:
-            _positive_int(value, flag)
-    if splits_per_minute is not None and splits_per_minute > sys.float_info.max:
-        raise ValueError("--max-splits-per-minute is too large")
+    if pool_size is not None:
+        _positive_int(pool_size, "--pool-size")
+
+
+def _rate_limiter(max_global_inflight, splits_per_minute, **options):
+    limiter = GlobalRateLimiter(max_global_inflight, splits_per_minute, **options)
+    if limiter.observes_attempts or max_global_inflight is not None or splits_per_minute is not None:
+        return limiter
 
 
 def _table_bindings(*groups, required=True):
@@ -544,14 +598,19 @@ def _run_stage(stack, args, payload, limiter):
         prepared = _invoke(worker.local_executable, ["plan-replay-dlq", *replay, "--out", job_path],
                            payload=payload)
         if "result" in prepared:
+            if limiter is not None:
+                limiter.set_concurrency(min(args.concurrency, args.pool_size or args.concurrency))
             return prepared["result"]
         attempt_id = prepared["attempt_id"]
     if args.execution_mode == "actor":
-        coordinator, executor, concurrency = _actor_job(stack, worker, args)
+        coordinator, executor, concurrency = _actor_job(
+            stack, worker, args, observe_attempts=limiter is not None and limiter.observes_attempts,
+        )
     else:
         coordinator, concurrency = worker, args.concurrency
         executor = RayExecutor(worker, args.timeout, args.ray_address,
-                               confirm_stop=args.max_global_inflight is not None)
+                               confirm_stop=limiter is not None and limiter.confirm_stop,
+                               report_failure=limiter is not None and limiter.observes_attempts)
     if replay is None:
         worker.local_executable = _worker_executable(args.worker, directory, payload)
     manifest = drive(coordinator, lambda: executor, timeout=args.timeout, concurrency=concurrency,
@@ -588,31 +647,36 @@ def main():
     parser.add_argument("--max-global-inflight", type=int, help="Maximum active split attempts per job")
     parser.add_argument("--max-splits-per-minute", "--splits-per-minute", type=int,
                         help="Maximum split dispatch rate per job")
+    parser.add_argument("--max-rpm", type=int, help="Soft job budget for inference requests per minute")
+    parser.add_argument("--max-tpm", type=int, help="Soft job budget for inference tokens per minute")
+    parser.add_argument("--adaptive-concurrency", action="store_true", help="Adjust split concurrency on retry or throttling signals")
+    parser.add_argument("--adaptive-cooldown", type=float, help="Seconds between AIMD adjustments after throttling (default 30)")
+    parser.add_argument("--adaptive-increase-every", type=int, help="Clean receipts per AIMD increase (default 8)")
     args = parser.parse_args()
     with ExitStack() as stack:
         payload = {}
         try:
             _validate_ray_address(args.ray_address)
             _validate_dispatch(args.timeout, args.concurrency, args.max_attempts)
+            limiter = _rate_limiter(
+                args.max_global_inflight, args.max_splits_per_minute,
+                max_rpm=args.max_rpm, max_tpm=args.max_tpm,
+                adaptive_concurrency=args.adaptive_concurrency,
+                adaptive_cooldown=args.adaptive_cooldown,
+                adaptive_increase_every=args.adaptive_increase_every,
+            )
+            _validate_scheduler(args.execution_mode, args.pool_size, limiter,
+                                replay=args.base_output_root is not None, ray_address=args.ray_address)
             if args.base_output_root is None:
                 if not args.job:
                     raise ValueError("--job is required when planning a stage")
                 list(_table_bindings(args.table, args.stage_table, args.stage_dlq_table, args.lance_table))
-                _validate_scheduler(args.execution_mode, args.pool_size, args.max_global_inflight,
-                                    args.max_splits_per_minute)
             else:
                 if not args.row_key or args.batch_size < 1:
                     raise ValueError("Replay requires --row-key and a positive --batch-size")
                 if args.stage_dlq_table or args.lance_table or len(args.table) + len(args.stage_table) > 1:
                     raise ValueError("Replay accepts one --table or --stage-table source")
                 list(_table_bindings(args.table, args.stage_table, required=False))
-                if args.pool_size is not None:
-                    _positive_int(args.pool_size, "--pool-size")
-            limiter = None
-            if args.max_global_inflight is not None or args.max_splits_per_minute is not None:
-                from rate_limiter import GlobalRateLimiter
-
-                limiter = GlobalRateLimiter(args.max_global_inflight, args.max_splits_per_minute)
             if args.secrets_stdin:
                 payload = _read_payload(sys.stdin)
             elif args.secrets_file:
@@ -620,6 +684,8 @@ def main():
             else:
                 payload = _inherited_payload()
             manifest = _run_stage(stack, args, payload, limiter)
+            if limiter is not None and limiter.observes_attempts:
+                manifest = {**manifest, "rate_limit_stats": limiter.stats}
         except ValueError as error:
             parser.error(_redact(str(error), {**_inherited_payload(), **payload}))
         except (OSError, RuntimeError, ImportError) as error:

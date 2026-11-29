@@ -8,12 +8,15 @@
 mod ai;
 mod codec;
 mod fingerprint;
+mod gc;
 #[cfg(feature = "lake")]
 mod lake;
 mod manifest_table;
 mod plan;
 mod replay;
 mod runner;
+#[cfg(feature = "s3")]
+mod s3_create_copy;
 mod scheduler;
 mod sink;
 
@@ -23,6 +26,7 @@ pub use codec::{
     DistExtensionRegistry, DistPhysicalCodec, ExtensionOperatorPolicy,
     NamedPhysicalExtensionCodec,
 };
+pub use gc::{GcReport, gc_stage};
 #[cfg(feature = "lake")]
 pub use lake::backfill_lance;
 pub use manifest_table::StageOutputReader;
@@ -37,6 +41,8 @@ pub use plan::{
 };
 pub use replay::{DlqReplay, ReplaySummary};
 pub use runner::LocalWorker;
+#[cfg(feature = "s3")]
+pub use s3_create_copy::build_dist_s3_store;
 pub use scheduler::{
     CommitOutcome, LeaseConfig, LeaseError, LeaseToken, LeasedSplitQueue, ManualClock,
     MonotonicClock, MonotonicTime, SplitState, SplitTransition, SystemClock,

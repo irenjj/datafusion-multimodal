@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+import stage_sdk
 from stage_sdk import StageResult, replay_dlq, run_stage
 
 
@@ -285,6 +286,9 @@ class RunStageTests(unittest.TestCase):
             ({"splits_per_minute": 0}, "splits-per-minute"),
             ({"concurrency": 0}, "concurrency"),
             ({"timeout": float("nan")}, "timeout"),
+            ({"max_rpm": float("nan")}, "max-rpm"),
+            ({"max_tpm": 0}, "max-tpm"),
+            ({"adaptive_cooldown": 1}, "adaptive-concurrency"),
             ({"max_attempts": -1}, "max-attempts"),
             ({"secrets": {}, "secrets_file": "/unused"}, "mutually exclusive"),
             ({"secrets": {"KEY=invalid": "value"}}, "environment names"),
@@ -296,6 +300,25 @@ class RunStageTests(unittest.TestCase):
                 with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, message):
                     run_stage(**options, **invalid)
             invoke.assert_not_called()
+
+    def test_quota_and_aimd_options_and_transient_report(self):
+        stats = {"decreases": 2, "min_effective_concurrency": 1, "quota_waits": 3}
+        with patch("stage_sdk.subprocess.run") as invoke:
+            invoke.return_value = subprocess.CompletedProcess(
+                [], 0, json.dumps({**manifest(), "rate_limit_stats": stats}), "",
+            )
+            result = run_stage(
+                sql="SELECT id FROM t", tables={"t": "input"}, output_root="/out",
+                max_rpm=50, max_tpm=1000, adaptive_concurrency=True,
+                adaptive_cooldown=2.5, adaptive_increase_every=3,
+            )
+        self.assertTrue({
+            "--max-rpm=50", "--max-tpm=1000", "--adaptive-concurrency",
+            "--adaptive-cooldown=2.5", "--adaptive-increase-every=3",
+        }.issubset(invoke.call_args.args[0]))
+        self.assertEqual(result.rate_limit_stats, stats)
+        with self.assertRaises(TypeError):
+            result.rate_limit_stats["decreases"] = 9
 
     def test_import_does_not_require_ray_or_driver(self):
         env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent)}
@@ -326,13 +349,13 @@ class ReplayDlqTests(unittest.TestCase):
             result = replay_dlq(
                 base_output_root=root / "base", output_root=root / "out",
                 sql="SELECT id FROM items", tables={"items": root / "input.parquet"},
-                row_key="id", execution_mode="task", ray_address="auto",
+                row_key="id", execution_mode="actor", ray_address="auto",
                 batch_size=16, pool_size=2, secrets={"PROVIDER_KEY": "sentinel-secret"},
             )
             (args,) = invoke.call_args.args
             self.assertEqual(Path(args[2]).name, "ray_driver.py")
             self.assertIn(f"--base-output-root={root / 'base'}", args)
-            self.assertIn("--execution-mode=task", args)
+            self.assertIn("--execution-mode=actor", args)
             self.assertIn("--batch-size=16", args)
             self.assertIn("--pool-size=2", args)
             self.assertIn("--secrets-stdin", args)
@@ -342,6 +365,21 @@ class ReplayDlqTests(unittest.TestCase):
             })
             self.assertEqual(result.data_uris()[0], str(root / "out" / FIRST / "data.parquet"))
             self.assertEqual((result.output_rows, result.dlq_rows), (3, 1))
+
+    def test_replay_quotas_imply_ray_and_conflicting_options_fail_early(self):
+        options = dict(base_output_root="/base", output_root="/out", sql="SELECT id FROM t",
+                       row_key="id", max_rpm=100, max_tpm=200, adaptive_concurrency=True)
+        with patch("stage_sdk.subprocess.run") as invoke:
+            with self.assertRaisesRegex(ValueError, "require actor or task"):
+                replay_dlq(**options, execution_mode="local")
+            with self.assertRaisesRegex(ValueError, "pool-size.*only.*actor"):
+                replay_dlq(**options, execution_mode="task", pool_size=2)
+            invoke.assert_not_called()
+            invoke.return_value = subprocess.CompletedProcess([], 0, json.dumps(manifest()), "")
+            replay_dlq(**options)
+        self.assertTrue({
+            "--execution-mode=actor", "--max-rpm=100", "--max-tpm=200", "--adaptive-concurrency",
+        }.issubset(invoke.call_args.args[0]))
 
     def test_replay_redacts_explicit_secrets_on_failure(self):
         with (tempfile.TemporaryDirectory() as directory,
@@ -354,6 +392,16 @@ class ReplayDlqTests(unittest.TestCase):
                     secrets={"KEY": "sentinel-secret"},
                 )
             self.assertNotIn("sentinel-secret", str(error.exception))
+
+
+class GcStageTests(unittest.TestCase):
+    def test_gc_worker_arguments_and_json_report(self):
+        payload = {"candidate_objects": 3, "candidate_bytes": 17, "deleted_objects": 0}
+        with patch("ray_driver._invoke", return_value=payload) as invoke:
+            self.assertEqual(stage_sdk.gc_stage("s3://test/out", dry_run=True, worker="worker"), payload)
+        self.assertEqual(invoke.call_args.args, (
+            "worker", ["gc-stage", "--output-root", "s3://test/out", "--dry-run"],
+        ))
 
 
 @unittest.skipUnless(os.environ.get("DIST_WORKER_REPLAY_E2E"),
@@ -410,6 +458,20 @@ class ReplayEndToEndTests(unittest.TestCase):
                     base_output_root=base, output_root=local, sql=retry_sql,
                     row_key="id", tables={"t": source}, worker=binary, batch_size=1,
                 ), local)
+                orphan = local / "attempts" / "split-0000000000000000-attempt-f00d" / "dlq.parquet"
+                orphan.parent.mkdir()
+                orphan.write_bytes(b"late orphan")
+                reserved = local / "_replay" / "00000000" / "RESERVED"
+                reservation = reserved.read_bytes()
+                dry = stage_sdk.gc_stage(local, dry_run=True, worker=binary)
+                self.assertEqual((dry["candidate_objects"], dry["candidate_bytes"]), (1, 11))
+                self.assertGreaterEqual(dry["replay_bytes"], len(reservation))
+                self.assertTrue(orphan.is_file())
+                actual = stage_sdk.gc_stage(local, worker=binary)
+                self.assertEqual(actual["deleted_objects"], 1)
+                self.assertFalse(orphan.exists())
+                self.assertEqual(reserved.read_bytes(), reservation)
+                check_result(StageResult.load(local), local)
                 ray_context = ray.init(address="local", num_cpus=2, include_dashboard=False,
                                        object_store_memory=80 * 1024**2)
                 self.addCleanup(ray.shutdown)
@@ -421,6 +483,7 @@ class ReplayEndToEndTests(unittest.TestCase):
                             [binary, "replay-dlq", "--base-output-root", str(base),
                              "--output-root", str(out), "--sql", retry_sql, "--row-key", "id",
                              "--table", f"t={source}", "--batch-size", "1", "--concurrency", "2",
+                             "--max-rpm", "100", "--max-tpm", "50000", "--adaptive-concurrency",
                              "--execution-mode", mode, "--ray-driver", str(driver),
                              "--ray-address", ray_context.address_info["gcs_address"], "--secrets-stdin"],
                             input=json.dumps({"OPENAI_API_KEY": secret}), capture_output=True,
@@ -430,7 +493,79 @@ class ReplayEndToEndTests(unittest.TestCase):
                         self.assertEqual(result.returncode, 0, result.stderr)
                         summary = json.loads(result.stdout)
                         self.assertEqual(summary["remaining_dlq_rows"], 1)
+                        self.assertEqual(summary["rate_limit_stats"]["min_effective_concurrency"], 2)
                         check_result(StageResult._from_document(summary, out), out)
+
+
+@unittest.skipUnless(os.environ.get("DIST_WORKER_429_E2E"),
+                     "requires an HTTP-enabled dist-worker, PyArrow and local Ray")
+class ThrottlingEndToEndTests(unittest.TestCase):
+    def test_ray_actors_and_tasks_back_off_on_a_failed_429_attempt(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        import ray
+
+        class Provider(BaseHTTPRequestHandler):
+            requests = 0
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                Provider.requests += 1
+                if Provider.requests % 2:
+                    self.send_response(429)
+                    body = b'{"error":{"message":"fixture rate limit"}}'
+                else:
+                    self.send_response(200)
+                    body = b'{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":4,"completion_tokens":1}}'
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        binary = Path(os.environ["DIST_WORKER_429_E2E"]).resolve()
+        worker_env = {key: value for key, value in os.environ.items()
+                      if not key.startswith(("AWS_", "MINIO_", "OPENAI_", "DF_DIST_LLM_"))
+                      and key != "RAY_ADDRESS"}
+        with (tempfile.TemporaryDirectory() as directory, HTTPServer(("127.0.0.1", 0), Provider) as server,
+              patch.dict(os.environ, worker_env, clear=True)):
+            root = Path(directory)
+            source = root / "input.parquet"
+            pq.write_table(pa.table({"id": [1]}), source)
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                session = ray.init(address="local", num_cpus=2, include_dashboard=False,
+                                   object_store_memory=80 * 1024**2)
+                for mode in ("actor", "task"):
+                    with self.subTest(mode=mode):
+                        result = run_stage(
+                            sql='''SELECT id, llm(CAST(id AS VARCHAR), 'chat', '{"on_error":"raise","max_retries":0}') AS answer FROM t''',
+                            tables={"t": source}, output_root=root / mode,
+                            worker=binary, execution_mode=mode, concurrency=2, max_attempts=2,
+                            ray_address=session.address_info["gcs_address"],
+                            max_tpm=100, adaptive_concurrency=True,
+                            secrets={
+                                "DF_DIST_LLM_BACKEND": "openai", "OPENAI_API_KEY": "mock-key",
+                                "OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}/v1",
+                            },
+                        )
+                        self.assertEqual(result.rate_limit_stats["decreases"], 1)
+                        self.assertEqual(result.rate_limit_stats["min_effective_concurrency"], 1)
+                        self.assertEqual((result.output_rows, result.llm_requests, result.input_tokens,
+                                          result.output_tokens), (1, 1, 4, 1))
+                        self.assertIn("attempt-0001", result.data_uris()[0])
+                        self.assertEqual(pq.read_table(result.data_uris()[0]).to_pylist(), [{"id": 1, "answer": "ok"}])
+                self.assertEqual(Provider.requests, 4)
+            finally:
+                ray.shutdown()
+                server.shutdown()
+                thread.join()
 
 
 if __name__ == "__main__":

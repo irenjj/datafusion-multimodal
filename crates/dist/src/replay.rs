@@ -30,8 +30,8 @@ use crate::fingerprint::split_fingerprint;
 use crate::manifest_table::validate_manifest;
 use crate::sink::{
     DATA_FILE, DLQ_FILE, DLQ_HASH_METADATA, MANIFEST_FILE, SplitCheckpoint, attempt_path,
-    checksum, encode_parquet, json_bytes, put_create, read_json, stage_path,
-    write_immutable,
+    checkpoint_path, checksum, encode_parquet, json_bytes, put_create, read_json,
+    stage_path, write_immutable,
 };
 use crate::{SplitMetrics, StageManifest, StageOutputReader};
 
@@ -176,10 +176,7 @@ impl DlqReplay {
 
     /// Store-relative directory for this attempt's snapshot and intermediate stage.
     pub fn workspace(&self, attempt_id: u32) -> Path {
-        self.output_root
-            .clone()
-            .join("_replay")
-            .join(format!("{attempt_id:08x}"))
+        replay_workspace(&self.output_root, attempt_id)
     }
 
     /// Materialize only the failed keys in Parquet under `workspace/input/`.
@@ -377,12 +374,7 @@ impl DlqReplay {
             .await?;
             files.dlq_rel_path = Some(path);
         }
-        let marker = self
-            .output_root
-            .clone()
-            .join("splits")
-            .join(split.split_fingerprint.as_str())
-            .join("COMMITTED.json");
+        let marker = checkpoint_path(&self.output_root, &split.split_fingerprint);
         let checkpoint = json_bytes(&split)?;
         let digest = checksum(&checkpoint);
         write_immutable(self.store.as_ref(), &marker, checkpoint, &digest).await?;
@@ -412,6 +404,13 @@ impl DlqReplay {
             manifest,
         })
     }
+}
+
+pub(crate) fn replay_workspace(output_root: &Path, attempt_id: u32) -> Path {
+    output_root
+        .clone()
+        .join("_replay")
+        .join(format!("{attempt_id:08x}"))
 }
 
 struct Inventory {

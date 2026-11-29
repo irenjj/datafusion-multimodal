@@ -18,8 +18,9 @@ use datafusion_dist::{
     bind_split_to_plan_with_codecs, split_plan_for_distribution_with_codecs,
 };
 use datafusion_lake::{InclusiveRowRange, LakeSplitExt, LakeSplitPayload};
+use lance::dataset::transaction::{Operation, Transaction};
 use lance::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
-use lance_table_runtime::{InsertBuilder, WriteMode, WriteParams};
+use lance_table_runtime::{CommitBuilder, InsertBuilder, Table, WriteMode, WriteParams};
 use object_store::{local::LocalFileSystem, path::Path as StorePath};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -27,6 +28,7 @@ use url::Url;
 use super::*;
 
 const IDS: [i32; 5] = [42, 7, 81, 15, 9];
+const VISIBLE_IDS: [i32; 3] = [7, 9, 42];
 
 async fn fixture(path: &Path, external: &Path) -> Result<()> {
     let mut blobs = BlobArrayBuilder::new(IDS.len());
@@ -59,6 +61,37 @@ async fn fixture(path: &Path, external: &Path) -> Result<()> {
         .execute(vec![batch])
         .await?;
     Ok(())
+}
+
+async fn fixture_with_deletions(path: &Path, external: &Path) -> Result<u64> {
+    fixture(path, external).await?;
+    let table = Table::open(path.to_str().unwrap()).await?;
+    let mut updated_fragments = Vec::new();
+    for (fragment, offset) in table.get_fragments().into_iter().zip([2, 0]) {
+        updated_fragments
+            .push(fragment.extend_deletions([offset]).await?.unwrap().into());
+    }
+    let committed = CommitBuilder::new(&table)
+        .execute(Transaction::new(
+            table.version_id(),
+            Operation::Delete {
+                updated_fragments,
+                deleted_fragment_ids: Vec::new(),
+                predicate: "id IN (81, 15)".into(),
+            },
+            None,
+        ))
+        .await?;
+    let fragments = committed.get_fragments();
+    assert_eq!(fragments.len(), 2);
+    assert!(
+        fragments
+            .iter()
+            .all(|f| f.metadata().deletion_file.is_some())
+    );
+    let dataset = lance::Dataset::open(path.to_str().unwrap()).await?;
+    assert_eq!(dataset.count_rows(None).await?, VISIBLE_IDS.len());
+    Ok(committed.version_id())
 }
 
 fn state(path: &Path) -> Result<(u64, SystemTime, [u8; 32])> {
@@ -111,6 +144,274 @@ fn assert_failure(output: &Output, message: &str) {
         String::from_utf8_lossy(&output.stderr).contains(message),
         "{output:?}"
     );
+}
+
+async fn publish_lance_winners(
+    dataset: &Path,
+    root: &Path,
+    sql: &str,
+    row_key: Option<&str>,
+    edit: impl Fn(RecordBatch) -> Result<RecordBatch>,
+) -> Result<()> {
+    let ctx = SessionContext::new();
+    ctx.register_table(
+        "source",
+        Arc::new(
+            datafusion_lake::LanceReadOnlyTable::open(
+                dataset.to_str().unwrap(),
+                None,
+                &Default::default(),
+            )
+            .await?,
+        ),
+    )?;
+    let plan = ctx.sql(sql).await?.create_physical_plan().await?;
+    let codecs = DistCodecs::default().with_lake()?;
+    let (stage, splits) = split_plan_for_distribution_with_codecs(plan, 0, &codecs)?;
+    let sink = ParquetSplitSink::try_new(
+        Arc::new(LocalFileSystem::new()),
+        &StorePath::from_absolute_path(root)?,
+        &stage,
+        &SinkOptions {
+            row_key: row_key.map(str::to_owned),
+        },
+    )?;
+    let runner = LocalWorker::new().with_codecs(codecs);
+    for split in &splits {
+        let output = runner.execute_split(&stage, split).await?;
+        let rows = edit(concat_batches(&stage.output_schema, &output.batches)?)?;
+        let attempt = sink.write_attempt(split, &[rows]).await?;
+        sink.commit_split(split, attempt).await?;
+    }
+    sink.finalize_stage(&splits).await?;
+    Ok(())
+}
+
+async fn assert_dv_backfill(keyed: bool) -> Result<()> {
+    let dir = tempdir()?;
+    let dataset = dir.path().join("source.lance");
+    let external = dir.path().join("external.blob");
+    let baseline = fixture_with_deletions(&dataset, &external).await?;
+    let mut files = vec![external];
+    list_files(&dataset.join("data"), &mut files)?;
+    assert!(
+        files
+            .iter()
+            .filter(|p| p.extension().is_some_and(|ext| ext == "blob"))
+            .count()
+            > 1
+    );
+    list_files(&dataset.join("_deletions"), &mut files)?;
+    let before = files.iter().map(|p| state(p)).collect::<Result<Vec<_>>>()?;
+
+    let older = dir.path().join("older");
+    run_local(
+        &dataset,
+        &older,
+        "SELECT id * 2 AS old_score FROM source",
+        &[],
+    )?;
+    let output = dir.path().join("out");
+    if keyed {
+        publish_lance_winners(
+            &dataset,
+            &output,
+            "SELECT id AS row_key, id * 7 AS score FROM source",
+            Some("row_key"),
+            |rows| {
+                let order =
+                    UInt64Array::from_iter_values((0..rows.num_rows() as u64).rev());
+                Ok(take_record_batch(&rows, &order)?)
+            },
+        )
+        .await?;
+    } else {
+        let manifest = run_local(
+            &dataset,
+            &output,
+            "SELECT CASE WHEN id = 7 THEN NULL ELSE id * 7 END AS score FROM source",
+            &[],
+        )?;
+        assert_eq!(manifest["splits"].as_array().unwrap().len(), 2);
+        assert_eq!(manifest["output_rows"], VISIBLE_IDS.len());
+    }
+
+    let response: Value =
+        serde_json::from_slice(&successful(backfill(&dataset, &output)?))?;
+    assert_eq!(response["dataset_version"], baseline + 1);
+    for (path, before) in files.iter().zip(before) {
+        assert_eq!(state(path)?, before, "{}", path.display());
+    }
+    let updated = lance::Dataset::open(dataset.to_str().unwrap()).await?;
+    assert_eq!(updated.version_id(), baseline + 1);
+    assert_eq!(updated.count_rows(None).await?, VISIBLE_IDS.len());
+    assert!(updated.schema().field("row_key").is_none());
+    let verified = dir.path().join("verified");
+    run_local(&dataset, &verified, "SELECT id, score FROM source", &[])?;
+    assert_eq!(
+        query_stage(&verified, "SELECT id, score FROM data ORDER BY id")?,
+        VISIBLE_IDS.map(|id| {
+            let score = (keyed || id != 7).then_some(id * 7);
+            json!({"id": id, "score": score})
+        }),
+    );
+    assert_failure(&backfill(&dataset, &older)?, "snapshot is stale");
+    Ok(())
+}
+
+#[tokio::test]
+async fn lake_dv_backfill_position_preserves_visible_offsets() -> Result<()> {
+    assert_dv_backfill(false).await
+}
+
+#[tokio::test]
+async fn lake_dv_backfill_key_reorders_visible_winners() -> Result<()> {
+    assert_dv_backfill(true).await
+}
+
+#[tokio::test]
+async fn lake_dv_gc_preserves_winners_for_lance_backfill() -> Result<()> {
+    let dir = tempdir()?;
+    let dataset = dir.path().join("source.lance");
+    let baseline =
+        fixture_with_deletions(&dataset, &dir.path().join("external.blob")).await?;
+    let root = dir.path().join("output");
+    let manifest = run_local(&dataset, &root, "SELECT id * 7 AS score FROM source", &[])?;
+    let stage = root
+        .join("stages")
+        .join(manifest["plan_fingerprint"].as_str().unwrap());
+    let splits = manifest["splits"].as_array().unwrap();
+    let winners = splits
+        .iter()
+        .map(|split| {
+            let path = stage.join(split["data_rel_path"].as_str().unwrap());
+            let bytes = fs::read(&path)?;
+            Ok((path, bytes))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let split_id = splits[0]["split_id"].as_u64().unwrap();
+    let loser = stage.join(format!(
+        "attempts/split-{split_id:016x}-attempt-0001/data.parquet"
+    ));
+    fs::create_dir(loser.parent().unwrap())?;
+    fs::write(&loser, &winners[0].1)?;
+    let orphan = stage.join("attempts/split-00000000000000ff-attempt-0000/dlq.parquet");
+    fs::create_dir(orphan.parent().unwrap())?;
+    fs::write(&orphan, b"partial attempt")?;
+
+    let gc = || -> Result<Value> {
+        let output = worker()
+            .args(["gc-stage", "--output-root"])
+            .arg(&root)
+            .output()?;
+        Ok(serde_json::from_slice(&successful(output))?)
+    };
+    let report = gc()?;
+    assert_eq!(report["deleted_objects"], 2);
+    assert!(!loser.exists());
+    assert!(!orphan.exists());
+    for (path, bytes) in &winners {
+        assert_eq!(&fs::read(path)?, bytes, "{}", path.display());
+    }
+
+    let response: Value =
+        serde_json::from_slice(&successful(backfill(&dataset, &root)?))?;
+    assert_eq!(response["dataset_version"], baseline + 1);
+    let verified = dir.path().join("verified");
+    run_local(&dataset, &verified, "SELECT id, score FROM source", &[])?;
+    assert_eq!(
+        query_stage(&verified, "SELECT id, score FROM data ORDER BY id")?,
+        VISIBLE_IDS.map(|id| json!({"id": id, "score": id * 7})),
+    );
+    let rerun = gc()?;
+    assert_eq!(rerun["candidate_objects"], 0);
+    assert_eq!(rerun["deleted_objects"], 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn lake_dv_backfill_rejects_bad_keys_and_visible_row_counts() -> Result<()> {
+    let dir = tempdir()?;
+    let dataset = dir.path().join("source.lance");
+    let baseline =
+        fixture_with_deletions(&dataset, &dir.path().join("external.blob")).await?;
+    for (name, keys, message) in [
+        ("deleted-key", [42, 81], "missing or repeated"),
+        ("duplicate-key", [42, 42], "missing or repeated"),
+    ] {
+        let root = dir.path().join(name);
+        publish_lance_winners(
+            &dataset,
+            &root,
+            "SELECT id AS row_key, id * 7 AS score FROM source",
+            Some("row_key"),
+            |rows| {
+                if rows.num_rows() != 2 {
+                    return Ok(rows);
+                }
+                Ok(RecordBatch::try_new(
+                    rows.schema(),
+                    vec![
+                        Arc::new(Int32Array::from(keys.to_vec())),
+                        rows.column(1).clone(),
+                    ],
+                )?)
+            },
+        )
+        .await?;
+        assert_failure(&backfill(&dataset, &root)?, message);
+    }
+    for (name, indices) in [("too-few", vec![0]), ("too-many", vec![0, 1, 1])] {
+        let root = dir.path().join(name);
+        publish_lance_winners(
+            &dataset,
+            &root,
+            "SELECT id * 7 AS score FROM source",
+            None,
+            |rows| {
+                if rows.num_rows() != 2 {
+                    return Ok(rows);
+                }
+                Ok(take_record_batch(
+                    &rows,
+                    &UInt64Array::from(indices.clone()),
+                )?)
+            },
+        )
+        .await?;
+        assert_failure(&backfill(&dataset, &root)?, "logical rows");
+    }
+    let current = lance::Dataset::open(dataset.to_str().unwrap()).await?;
+    assert_eq!(current.version_id(), baseline);
+    assert!(current.schema().field("score").is_none());
+    Ok(())
+}
+
+#[cfg(feature = "ai")]
+#[tokio::test]
+async fn lake_dv_backfill_rejects_dlq() -> Result<()> {
+    let dir = tempdir()?;
+    let dataset = dir.path().join("source.lance");
+    let external = dir.path().join("external.blob");
+    let baseline = fixture_with_deletions(&dataset, &external).await?;
+    fs::remove_file(external)?;
+    let output = dir.path().join("out");
+    let manifest = run_local(
+        &dataset,
+        &output,
+        r#"SELECT id, vlm(CAST(id AS VARCHAR), payload, 'vision',
+                 '{"on_error":"envelope","max_media_bytes":64}') AS label FROM source"#,
+        &["--row-key", "id"],
+    )?;
+    assert_eq!(manifest["dlq_rows"], 1);
+    assert_failure(&backfill(&dataset, &output)?, "zero DLQ rows");
+    assert_eq!(
+        lance::Dataset::open(dataset.to_str().unwrap())
+            .await?
+            .version_id(),
+        baseline
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -284,7 +585,7 @@ async fn lake_backfill_validates_coverage_and_keeps_only_new_columns() -> Result
         "SELECT id, id * 3 AS score FROM source WHERE id > 30",
         &["--row-key", "id"],
     )?;
-    assert_failure(&backfill(&dataset, &root)?, "physical rows");
+    assert_failure(&backfill(&dataset, &root)?, "visible rows");
     assert_failure(&backfill(&other, &root)?, "source dataset");
 
     let keyed = dir.path().join("keyed");
@@ -300,43 +601,17 @@ async fn lake_backfill_validates_coverage_and_keeps_only_new_columns() -> Result
         "unchanged source --row-key",
     );
 
-    let ctx = SessionContext::new();
-    ctx.register_table(
-        "source",
-        Arc::new(
-            datafusion_lake::LanceReadOnlyTable::open(
-                dataset.to_str().unwrap(),
-                None,
-                &Default::default(),
-            )
-            .await?,
-        ),
-    )?;
-    let plan = ctx
-        .sql("SELECT id AS row_key, id * 3 AS score FROM source")
-        .await?
-        .create_physical_plan()
-        .await?;
-    let codecs = DistCodecs::default().with_lake()?;
-    let (stage, splits) = split_plan_for_distribution_with_codecs(plan, 0, &codecs)?;
-    let sink = ParquetSplitSink::try_new(
-        Arc::new(LocalFileSystem::new()),
-        &StorePath::from_absolute_path(&keyed)?,
-        &stage,
-        &SinkOptions {
-            row_key: Some("row_key".into()),
+    publish_lance_winners(
+        &dataset,
+        &keyed,
+        "SELECT id AS row_key, id * 3 AS score FROM source",
+        Some("row_key"),
+        |rows| {
+            let order = UInt64Array::from_iter_values((0..rows.num_rows() as u64).rev());
+            Ok(take_record_batch(&rows, &order)?)
         },
-    )?;
-    let runner = LocalWorker::new().with_codecs(codecs);
-    for split in &splits {
-        let output = runner.execute_split(&stage, split).await?;
-        let rows = concat_batches(&stage.output_schema, &output.batches)?;
-        let order = UInt64Array::from_iter_values((0..rows.num_rows() as u64).rev());
-        let rows = take_record_batch(&rows, &order)?;
-        let attempt = sink.write_attempt(split, &[rows]).await?;
-        sink.commit_split(split, attempt).await?;
-    }
-    sink.finalize_stage(&splits).await?;
+    )
+    .await?;
     successful(backfill(&dataset, &keyed)?);
     let updated = lance::Dataset::open(dataset.to_str().unwrap()).await?;
     assert!(updated.schema().field("score").is_some());
@@ -450,5 +725,16 @@ async fn lake_row_ranges_replay_in_a_fresh_worker() -> Result<()> {
             .as_ref(),
         &[IDS[1]]
     );
+    let root = dir.path().join("ranged");
+    let sink = ParquetSplitSink::try_new(
+        Arc::new(LocalFileSystem::new()),
+        &StorePath::from_absolute_path(&root)?,
+        &stage,
+        &SinkOptions::default(),
+    )?;
+    let attempt = sink.write_attempt(&splits[0], &[batch]).await?;
+    sink.commit_split(&splits[0], attempt).await?;
+    sink.finalize_stage(&splits).await?;
+    assert_failure(&backfill(&dataset, &root)?, "without row ranges");
     Ok(())
 }

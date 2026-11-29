@@ -237,6 +237,21 @@ class PoolTests(unittest.TestCase):
         self.assertIs(executor.submit(7, 1), replacement.run_split.remote.return_value)
         replacement.run_split.remote.assert_called_once_with(1, 7, 1)
 
+    def test_revoked_actor_can_return_a_completed_receipt_for_accounting(self):
+        ray = Mock()
+        worker = SimpleNamespace(job_path=Mock(), executable="worker", payload={})
+        worker.job_path.read_bytes.return_value = b"{}"
+        create_actor = Mock()
+        actor = create_actor.remote.return_value
+        result = {**receipt(7, 0), "metrics": {"llm_requests": 2}}
+        ray.get.side_effect = [None, result]
+        executor = RayActorExecutor(ray, worker, 5, create_actor, Mock(), observe_attempts=True)
+        handle = executor.submit(7, 0)
+        self.assertEqual(executor.cancel(handle), result)
+        self.assertEqual([entry.args[0] for entry in ray.get.call_args_list],
+                         [actor.revoke.remote.return_value, handle])
+        self.assertEqual(ray.get.call_args.kwargs, {"timeout": 0})
+
 
 @unittest.skipUnless(os.environ.get("DIST_WORKER_E2E"), "requires a dist-worker binary and local Ray")
 class ActorPoolEndToEndTests(unittest.TestCase):
@@ -271,6 +286,7 @@ finally:
                  "--sql", "SELECT id + 1 AS id FROM t", "--table", f"t={source}",
                  "--output-root", str(output), "--job", str(job), "--pool-size", "2",
                  "--max-global-inflight", "2", "--max-splits-per-minute", "120000",
+                 "--max-rpm", "100", "--max-tpm", "50000", "--adaptive-concurrency",
                  "--secrets-stdin", "--timeout", "45"],
                 cwd=python_dir, input=json.dumps({"OPENAI_API_KEY": secret}),
                 env=env, capture_output=True, text=True, timeout=180,
@@ -280,6 +296,10 @@ finally:
             self.assertEqual(completed.returncode, 0, completed.stderr)
             self.assertNotIn(secret, job.read_text())
             manifest = json.loads(completed.stdout)
+            stats = manifest.pop("rate_limit_stats")
+            self.assertEqual(stats["min_effective_concurrency"], 2)
+            self.assertEqual(stats["decreases"], 0)
+            self.assertGreaterEqual(stats["quota_waits"], 1)
             stage = output / "stages" / manifest["plan_fingerprint"]
             self.assertEqual(manifest, json.loads((stage / "STAGE_MANIFEST.json").read_text()))
             self.assertEqual(manifest["output_rows"], 32)

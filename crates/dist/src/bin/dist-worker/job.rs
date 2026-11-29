@@ -11,11 +11,11 @@ use std::sync::Arc;
 use datafusion::common::{Result, plan_datafusion_err, plan_err};
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
-#[cfg(any(feature = "ai", feature = "lake"))]
+#[cfg(feature = "ai")]
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::SQLOptions;
 use datafusion::execution::object_store::ObjectStoreUrl;
-#[cfg(any(feature = "ai", feature = "lake"))]
+#[cfg(feature = "ai")]
 use datafusion::execution::runtime_env::RuntimeEnv;
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::{ParquetReadOptions, SessionConfig, SessionContext};
@@ -34,11 +34,11 @@ use datafusion_dist::{DistExtensionRegistry, LlmExecCodec};
 #[cfg(all(feature = "lake", feature = "ai"))]
 use datafusion_lake::LakeMediaResolver;
 #[cfg(feature = "lake")]
-use datafusion_lake::{LakeTableOptions, LanceReadOnlyTable, dist::LakeRuntimeConfig};
+use datafusion_lake::{
+    LakeObjectStores, LakeTableOptions, LanceReadOnlyTable, dist::LakeRuntimeConfig,
+};
 #[cfg(feature = "lake")]
 use lance::dataset::builder::DatasetBuilder;
-#[cfg(feature = "lake")]
-use lance_io::object_store::ObjectStoreParams;
 #[cfg(feature = "s3")]
 use object_store::aws::AmazonS3Builder;
 use object_store::{ObjectStore, local::LocalFileSystem, path::Path as StorePath};
@@ -138,16 +138,26 @@ impl StageJob {
             }
         }
         #[cfg(feature = "lake")]
-        for table in &options.lance_tables {
-            let (name, path) = table_binding(table, "--lance-table")?;
-            let source = Location::parse(path)?;
-            source.register_input(&ctx, &mut input_stores)?;
-            let table = LanceReadOnlyTable::open_with_builder(
-                source.lance_builder(ctx.runtime_env().as_ref())?,
-                &LakeTableOptions::default(),
-            )
-            .await?;
-            ctx.register_table(name, Arc::new(table))?;
+        if lake {
+            let mut bindings = Vec::with_capacity(options.lance_tables.len());
+            for table in &options.lance_tables {
+                let (name, path) = table_binding(table, "--lance-table")?;
+                let source = Location::parse(path)?;
+                source.register_input(&ctx, &mut input_stores)?;
+                bindings.push((name, source));
+            }
+            let stores = lake_object_stores(&ctx, &input_stores)?;
+            register_lake_runtime(&ctx, &stores);
+            for (name, source) in bindings {
+                let table = LanceReadOnlyTable::open_with_stores(
+                    source.0.as_str(),
+                    None,
+                    &LakeTableOptions::default(),
+                    &stores,
+                )
+                .await?;
+                ctx.register_table(name, Arc::new(table))?;
+            }
         }
         let plan = ctx
             .sql_with_options(&options.sql, read_only_sql())
@@ -213,6 +223,13 @@ impl StageJob {
     }
 
     pub(super) fn worker(&self) -> Result<LocalWorker> {
+        self.worker_with_stores(Location::store)
+    }
+
+    fn worker_with_stores(
+        &self,
+        open_store: impl Fn(&Location) -> Result<Arc<dyn ObjectStore>>,
+    ) -> Result<LocalWorker> {
         let ctx = session(self.lake)?;
         for origin in &self.input_stores {
             let location = Location::parse(origin)?;
@@ -222,7 +239,11 @@ impl StageJob {
             {
                 return plan_err!("Unsupported object store binding in stage job");
             }
-            location.register(&ctx)?;
+            ctx.register_object_store(&location.0, open_store(&location)?);
+        }
+        #[cfg(feature = "lake")]
+        if self.lake {
+            register_lake_runtime(&ctx, &lake_object_stores(&ctx, &self.input_stores)?);
         }
         Ok(LocalWorker::with_context(ctx).with_codecs(codecs()?))
     }
@@ -298,17 +319,51 @@ pub(super) async fn backfill_lance(dataset: &str, root: &str) -> Result<u64> {
     let ctx = SessionContext::new();
     let dataset = Location::parse(dataset)?;
     let root = Location::parse(root)?;
-    let mut stores = BTreeSet::new();
-    root.register_input(&ctx, &mut stores)?;
-    dataset.register_input(&ctx, &mut stores)?;
+    let mut inputs = BTreeSet::new();
+    root.register_input(&ctx, &mut inputs)?;
+    dataset.register_input(&ctx, &mut inputs)?;
+    let stores = lake_object_stores(&ctx, &inputs)?;
     datafusion_dist::backfill_lance(
         &ctx,
         ObjectStoreUrl::parse(root.origin())?,
         &root.store_path()?,
         dataset.0.as_str(),
-        &dataset.lance_params(ctx.runtime_env().as_ref())?,
+        &stores,
     )
     .await
+}
+
+#[cfg(feature = "lake")]
+fn lake_object_stores(
+    ctx: &SessionContext,
+    origins: &BTreeSet<String>,
+) -> Result<LakeObjectStores> {
+    let mut stores = LakeObjectStores::default();
+    let runtime = ctx.runtime_env();
+    for origin in origins {
+        stores.register(
+            origin,
+            runtime.object_store(ObjectStoreUrl::parse(origin)?)?,
+        )?;
+    }
+    Ok(stores)
+}
+
+#[cfg(feature = "lake")]
+fn register_lake_runtime(ctx: &SessionContext, stores: &LakeObjectStores) {
+    LakeRuntimeConfig::default()
+        .with_object_stores(stores.clone())
+        .with_lance_builder(|uri| {
+            let source = Location::parse(uri)?;
+            if source.0.scheme() != "file" {
+                return plan_err!(
+                    "Missing Lake object store binding for {}",
+                    source.origin()
+                );
+            }
+            Ok(DatasetBuilder::from_uri(source.0.as_str()))
+        })
+        .register(ctx.state_ref().write().config_mut());
 }
 
 fn read_only_sql() -> SQLOptions {
@@ -475,51 +530,31 @@ impl Location {
     }
 
     #[cfg(feature = "s3")]
-    fn s3_builder(&self) -> AmazonS3Builder {
+    fn s3_builder(&self) -> Result<AmazonS3Builder> {
         // The URI supplies the bucket. Connection settings come from the environment.
-        AmazonS3Builder::from_env()
-            .with_bucket_name(self.0.host_str().expect("S3 locations have a bucket"))
+        if std::env::var_os("AWS_COPY_IF_NOT_EXISTS")
+            .is_some_and(|mode| mode.to_str().is_none())
+        {
+            return plan_err!(
+                "AWS_COPY_IF_NOT_EXISTS must be UTF-8 for {}",
+                self.origin()
+            );
+        }
+        Ok(AmazonS3Builder::from_env()
+            .with_bucket_name(self.0.host_str().expect("S3 locations have a bucket")))
     }
 
     fn store(&self) -> Result<Arc<dyn ObjectStore>> {
         Ok(match self.0.scheme() {
             "file" => Arc::new(LocalFileSystem::new()),
             #[cfg(feature = "s3")]
-            "s3" => Arc::new(self.s3_builder().build()?),
+            "s3" => datafusion_dist::build_dist_s3_store(self.s3_builder()?)?,
             scheme => return plan_err!("Unsupported object store binding: {scheme}"),
         })
     }
 
     fn sink(&self, stage: &StagePlan, options: &SinkOptions) -> Result<ParquetSplitSink> {
         ParquetSplitSink::try_new(self.store()?, &self.store_path()?, stage, options)
-    }
-
-    #[cfg(feature = "lake")]
-    fn lance_builder(&self, runtime: &RuntimeEnv) -> Result<DatasetBuilder> {
-        Ok(DatasetBuilder::from_uri(self.0.as_str())
-            .with_store_params(self.lance_params(runtime)?))
-    }
-
-    #[cfg(feature = "lake")]
-    fn lance_params(&self, runtime: &RuntimeEnv) -> Result<ObjectStoreParams> {
-        if self.0.scheme() == "file" {
-            return Ok(ObjectStoreParams::default());
-        }
-        // The pinned Lance builder uses Path::from on an injected store's URL.
-        // Refuse paths where that would resolve to a different S3 key.
-        if StorePath::from(self.0.path()) != self.store_path()? {
-            return plan_err!(
-                "This Lance version cannot open an escaped S3 dataset path"
-            );
-        }
-        #[expect(deprecated)]
-        Ok(ObjectStoreParams {
-            object_store: Some((
-                runtime.object_store_registry.get_store(&self.0)?,
-                self.0.clone(),
-            )),
-            ..Default::default()
-        })
     }
 }
 
@@ -530,41 +565,28 @@ fn session(lake: bool) -> Result<SessionContext> {
     }
     let mut config = SessionConfig::new().with_target_partitions(1);
     config.options_mut().optimizer.repartition_file_scans = false;
-    #[cfg(any(feature = "ai", feature = "lake"))]
+    #[cfg(feature = "ai")]
     {
         let runtime = Arc::new(RuntimeEnv::default());
         #[cfg(feature = "lake")]
         if lake {
-            LakeRuntimeConfig::default()
-                .with_lance_builder({
-                    let runtime = Arc::clone(&runtime);
-                    move |uri| Location::parse(uri)?.lance_builder(&runtime)
-                })
-                .register(&mut config);
+            let resolver: Arc<dyn datafusion_ai::MediaResolver> = Arc::new(
+                LakeMediaResolver::new(Arc::clone(&runtime.object_store_registry)),
+            );
+            config = config.with_extension(Arc::new(resolver));
         }
-        #[cfg(feature = "ai")]
-        {
-            #[cfg(feature = "lake")]
-            if lake {
-                let resolver: Arc<dyn datafusion_ai::MediaResolver> = Arc::new(
-                    LakeMediaResolver::new(Arc::clone(&runtime.object_store_registry)),
-                );
-                config = config.with_extension(Arc::new(resolver));
-            }
-            if !lake {
-                config = config.with_extension(Arc::new(ObjectStoreMediaResolver::new(
-                    Arc::clone(&runtime.object_store_registry),
-                )));
-            }
+        if !lake {
+            config = config.with_extension(Arc::new(ObjectStoreMediaResolver::new(
+                Arc::clone(&runtime.object_store_registry),
+            )));
         }
         let builder = SessionStateBuilder::new_with_default_features()
             .with_config(config)
-            .with_runtime_env(runtime);
-        #[cfg(feature = "ai")]
-        let builder = builder.with_llm_provider_registry(llm_registry()?);
+            .with_runtime_env(runtime)
+            .with_llm_provider_registry(llm_registry()?);
         Ok(SessionContext::new_with_state(builder.build()))
     }
-    #[cfg(not(any(feature = "ai", feature = "lake")))]
+    #[cfg(not(feature = "ai"))]
     {
         let _ = lake;
         Ok(SessionContext::new_with_config(config))
@@ -719,25 +741,34 @@ mod s3_tests {
     use super::*;
 
     #[cfg(feature = "lake")]
+    mod loopback;
+
+    #[cfg(feature = "lake")]
     #[tokio::test]
     async fn lance_reuses_registered_s3_store_for_scan_and_backfill() -> Result<()> {
+        lance_s3_roundtrip(Arc::new(object_store::memory::InMemory::new())).await
+    }
+
+    #[cfg(feature = "lake")]
+    async fn lance_s3_roundtrip(store: Arc<dyn ObjectStore>) -> Result<()> {
         use datafusion::arrow::array::{Int32Array, RecordBatch};
         use datafusion::execution::object_store::ObjectStoreUrl;
         use lance_table_runtime::InsertBuilder;
         use object_store::ObjectStoreExt;
-        use object_store::memory::InMemory;
 
         let ctx = session(true)?;
-        let location = Location::parse("s3://lance-fixture/source.lance")?;
-        let store = Arc::new(InMemory::new());
+        let location = Location::parse("s3://lance-fixture/source%20data.lance")?;
         ctx.register_object_store(&location.0, store.clone());
-        let params = location.lance_params(ctx.runtime_env().as_ref())?;
+        let input_stores = BTreeSet::from([location.origin().to_owned()]);
+        let stores = lake_object_stores(&ctx, &input_stores)?;
+        assert!(Arc::ptr_eq(&store, &stores.resolve(&location.0).unwrap()));
+        register_lake_runtime(&ctx, &stores);
         let rows = RecordBatch::try_from_iter([(
             "id",
             Arc::new(Int32Array::from(vec![7, 3])) as _,
         )])?;
         let fixture = tempfile::tempdir()?;
-        let local = fixture.path().join("source.lance");
+        let local = fixture.path().join("source data.lance");
         InsertBuilder::new(local.to_str().unwrap())
             .execute(vec![rows])
             .await
@@ -758,71 +789,128 @@ mod s3_tests {
                 }
             }
         }
-        let table = LanceReadOnlyTable::open_with_builder(
-            location.lance_builder(ctx.runtime_env().as_ref())?,
+        let table = LanceReadOnlyTable::open_with_stores(
+            location.0.as_str(),
+            None,
             &LakeTableOptions::default(),
+            &stores,
         )
         .await?;
         ctx.register_table("source", Arc::new(table))?;
         let plan = ctx
-            .sql("SELECT id * 2 AS score FROM source")
+            .sql("SELECT id AS row_key, id * 2 AS score FROM source")
             .await?
             .create_physical_plan()
             .await?;
         let (stage, splits) =
             split_plan_for_distribution_with_codecs(plan, 0, &codecs()?)?;
-        let worker = LocalWorker::with_context(ctx.clone()).with_codecs(codecs()?);
         let root = StorePath::from("output");
-        let sink =
-            ParquetSplitSink::try_new(store, &root, &stage, &SinkOptions::default())?;
-        for split in &splits {
-            let output = worker.execute_split(&stage, split).await?;
+        let options = SinkOptions {
+            row_key: Some("row_key".into()),
+        };
+        let job = StageJob {
+            schema: SCHEMA.into(),
+            stage,
+            input_stores,
+            lake: true,
+            options,
+            output_root: Some(format!("{}/{root}", location.origin())),
+            pending_splits: splits.iter().map(PendingSplit::from).collect(),
+            splits,
+        };
+        let mut encoded = Vec::new();
+        crate::write_json(&mut encoded, &job)?;
+        let job: StageJob = crate::read_json(encoded.as_slice())?;
+        job.validate()?;
+        let worker = job.worker_with_stores(|binding| {
+            assert_eq!(binding.origin(), location.origin());
+            Ok(store.clone())
+        })?;
+        let sink = ParquetSplitSink::try_new(store, &root, job.stage(), &job.options)?;
+        for split in &job.splits {
+            let output = worker.execute_split(job.stage(), split).await?;
             let attempt = sink.write_attempt(split, &output.batches).await?;
             sink.commit_split(split, attempt).await?;
         }
-        assert_eq!(sink.finalize_stage(&splits).await?.output_rows, 2);
+        assert_eq!(sink.finalize_stage(&job.splits).await?.output_rows, 2);
         let version = datafusion_dist::backfill_lance(
             &ctx,
             ObjectStoreUrl::parse(location.origin())?,
             &root,
             location.0.as_str(),
-            &params,
+            &stores,
         )
         .await?;
         assert_eq!(version, 2);
+        let table = LanceReadOnlyTable::open_with_stores(
+            location.0.as_str(),
+            None,
+            &LakeTableOptions::default(),
+            &stores,
+        )
+        .await?;
+        assert_eq!(table.dataset_version(), version);
+        ctx.register_table("updated", Arc::new(table))?;
+        let batches = ctx
+            .sql("SELECT id, score FROM updated ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        datafusion::common::assert_batches_eq!(
+            &[
+                "+----+-------+",
+                "| id | score |",
+                "+----+-------+",
+                "| 3  | 6     |",
+                "| 7  | 14    |",
+                "+----+-------+"
+            ],
+            &batches
+        );
         Ok(())
     }
 
     #[test]
     fn s3_builder_preserves_environment() -> Result<()> {
-        if std::env::var_os("DF_DIST_TEST_S3_CONFIG").is_none() {
+        let Ok(expected_copy) = std::env::var("DF_DIST_TEST_S3_CONFIG") else {
             const TEST: &str = "job::s3_tests::s3_builder_preserves_environment";
-            let result = Command::new(std::env::current_exe()?)
-                .args(["--exact", TEST, "--nocapture"])
-                .env_clear()
-                .envs([
-                    ("DF_DIST_TEST_S3_CONFIG", "1"),
-                    ("AWS_BUCKET", "environment-bucket"),
-                    ("AWS_ENDPOINT", "http://host:80"),
-                    ("AWS_ALLOW_HTTP", "true"),
-                    ("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "false"),
-                    ("AWS_REGION", "us-west-2"),
-                    ("AWS_ACCESS_KEY_ID", "test-key"),
-                    ("AWS_SECRET_ACCESS_KEY", "test-secret"),
-                ])
-                .output()?;
-            let stdout = String::from_utf8_lossy(&result.stdout);
-            assert!(
-                result.status.success() && stdout.contains("1 passed"),
-                "{stdout}\n{}",
-                String::from_utf8_lossy(&result.stderr)
-            );
+            let custom = "header: cf-copy-destination-if-none-match: *";
+            for configured in [Some(custom), None] {
+                let mut command = Command::new(std::env::current_exe()?);
+                command
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env_clear()
+                    .envs([
+                        ("DF_DIST_TEST_S3_CONFIG", configured.unwrap_or_default()),
+                        ("AWS_BUCKET", "environment-bucket"),
+                        ("AWS_ENDPOINT", "http://host:80"),
+                        ("AWS_ALLOW_HTTP", "true"),
+                        ("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "false"),
+                        ("AWS_REGION", "us-west-2"),
+                        ("AWS_ACCESS_KEY_ID", "test-key"),
+                        ("AWS_SECRET_ACCESS_KEY", "test-secret"),
+                    ]);
+                if let Some(mode) = configured {
+                    command.env("AWS_COPY_IF_NOT_EXISTS", mode);
+                }
+                let result = command.output()?;
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
             return Ok(());
-        }
+        };
 
         use AmazonS3ConfigKey::*;
         let location = Location::parse("s3://stage-bucket/path/file.parquet")?;
-        let builder = location.s3_builder();
+        let builder = location.s3_builder()?;
+        assert_eq!(
+            builder.get_config_value(&CopyIfNotExists).as_deref(),
+            (!expected_copy.is_empty()).then_some(expected_copy.as_str())
+        );
         for (key, value) in [
             (Bucket, "stage-bucket"),
             (Endpoint, "http://host:80"),
@@ -834,7 +922,7 @@ mod s3_tests {
         ] {
             assert_eq!(builder.get_config_value(&key).as_deref(), Some(value));
         }
-        builder.build()?;
+        location.store()?;
         Ok(())
     }
 }

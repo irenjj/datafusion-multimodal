@@ -377,14 +377,14 @@ impl SplitFileEnvelope {
 #[cfg(feature = "lake")]
 pub(crate) fn decode_lake_split(
     file_proto: &[u8],
-) -> Result<datafusion_lake::LakeSplitExt> {
+) -> Result<(datafusion_lake::LakeSplitExt, Vec<u8>)> {
     use datafusion_lake::{LAKE_SPLIT_EXT_NAME, LAKE_SPLIT_EXT_VERSION, LakeSplitExt};
 
     let envelope = SplitFileEnvelope::decode(file_proto)
         .map_err(|error| plan_datafusion_err!("Invalid split protobuf: {error}"))?;
     let mut entries = envelope
         .extensions
-        .iter()
+        .into_iter()
         .filter(|entry| entry.extension_name == LAKE_SPLIT_EXT_NAME);
     let entry = entries
         .next()
@@ -393,9 +393,11 @@ pub(crate) fn decode_lake_split(
         return plan_err!("Duplicate or unsupported lake split extension");
     }
     let file = datafusion_lake::dist::decode_split(&entry.payload)?;
-    file.extension::<LakeSplitExt>()
+    let split = file
+        .extension::<LakeSplitExt>()
         .cloned()
-        .ok_or_else(|| plan_datafusion_err!("Missing decoded lake split extension"))
+        .ok_or_else(|| plan_datafusion_err!("Missing decoded lake split extension"))?;
+    Ok((split, entry.payload))
 }
 
 /// Extract the planned files/ranges and serialize a template with no file groups.

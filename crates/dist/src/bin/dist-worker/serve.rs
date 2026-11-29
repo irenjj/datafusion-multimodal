@@ -8,12 +8,12 @@ use std::io::{self, BufRead};
 use datafusion::common::{Result, exec_datafusion_err, plan_datafusion_err, plan_err};
 use datafusion_dist::{
     LeaseConfig, LocalWorker, ParquetSplitSink, PreparedStage, ReplaySummary,
-    StageManifest,
+    SplitMetrics, StageManifest,
 };
 use serde::{Deserialize, Serialize};
 
 use super::replay::{ReplayOptions, lease_config};
-use super::{AttemptReceipt, StageJob, write_json};
+use super::{AttemptReceipt, FailureDetails, StageJob, run_attempt, write_json};
 
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
@@ -53,7 +53,8 @@ enum Reply<'a> {
 
 #[derive(Serialize)]
 struct Failure {
-    code: &'static str,
+    #[serde(flatten)]
+    details: FailureDetails,
     message: String,
 }
 
@@ -125,7 +126,11 @@ impl Server {
             .ok_or_else(|| plan_datafusion_err!("No stage loaded for job_id"))
     }
 
-    async fn handle(&mut self, request: Request) -> Result<Response> {
+    async fn handle(
+        &mut self,
+        request: Request,
+        failure_metrics: &mut Option<SplitMetrics>,
+    ) -> Result<Response> {
         match request {
             Request::Ping => Ok(Response::Pong {
                 protocol: "df-worker-serve-v1",
@@ -149,11 +154,10 @@ impl Server {
             } => {
                 let loaded = self.job(&job_id)?;
                 let split = loaded.job.split(split_id, attempt_id)?;
-                let output = loaded.stage.execute_split(&split).await?;
-                Ok(Response::Receipt(AttemptReceipt {
-                    artifact: loaded.sink.write_attempt(&split, &output.batches).await?,
-                    metrics: output.metrics,
-                }))
+                Ok(Response::Receipt(
+                    run_attempt(&loaded.stage, &loaded.sink, &split, failure_metrics)
+                        .await?,
+                ))
             }
             Request::CommitSplit { job_id, receipt } => {
                 let loaded = self.job(&job_id)?;
@@ -198,11 +202,12 @@ pub(super) fn run() -> Result<()> {
     let mut output = io::stdout().lock();
     // Read bytes so invalid UTF-8 is a request error and the next line remains usable.
     for line in io::stdin().lock().split(b'\n') {
+        let mut failure_metrics = None;
         let (result, code, shutdown) = match serde_json::from_slice::<Request>(&line?) {
             Ok(request) => {
                 let shutdown = matches!(request, Request::Shutdown);
                 (
-                    runtime.block_on(server.handle(request)),
+                    runtime.block_on(server.handle(request, &mut failure_metrics)),
                     "command_failed",
                     shutdown,
                 )
@@ -218,7 +223,7 @@ pub(super) fn run() -> Result<()> {
             Err(error) => Reply::Failure {
                 ok: false,
                 error: Failure {
-                    code,
+                    details: FailureDetails::new(error, code, failure_metrics),
                     message: error.to_string(),
                 },
             },

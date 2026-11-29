@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::process::ExitCode;
@@ -10,8 +10,14 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use datafusion::arrow::json::writer::{LineDelimited, WriterBuilder};
-use datafusion::common::{Result, exec_datafusion_err, plan_datafusion_err, plan_err};
-use datafusion_dist::{AttemptArtifact, LeaseConfig, SinkOptions, SplitMetrics};
+use datafusion::common::{
+    DataFusionError, Result, exec_datafusion_err, plan_datafusion_err, plan_err,
+};
+use datafusion::prelude::SessionContext;
+use datafusion_dist::{
+    AttemptArtifact, LeaseConfig, ParquetSplitSink, PreparedStage, SinkOptions, Split,
+    SplitMetrics, gc_stage,
+};
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -28,7 +34,8 @@ dist-worker run-split --job JOB --split-id N --attempt-id N [--output-root PATH]
 dist-worker commit-split --job JOB [--artifact FILE|-] [--output-root PATH]
 dist-worker finalize-stage --job JOB [--output-root PATH]
 dist-worker query-stage --output-root PATH --sql SQL
-dist-worker replay-dlq --base-output-root BASE --output-root PATH --sql SQL --row-key COLUMN [--table name=path | --stage-table name=PATH] [--execution-mode local|actor|task] [--batch-size N] [--pool-size N] [--ray-address ADDRESS] [--secrets-stdin]
+dist-worker gc-stage --output-root PATH [--dry-run]
+dist-worker replay-dlq --base-output-root BASE --output-root PATH --sql SQL --row-key COLUMN [--table name=path | --stage-table name=PATH] [--execution-mode local|actor|task] [--batch-size N] [--pool-size N] [--ray-address ADDRESS] [--secrets-stdin] [--max-rpm N] [--max-tpm N] [--adaptive-concurrency] [--adaptive-cooldown SECONDS] [--adaptive-increase-every N]
 dist-worker serve
 dist-worker run-local --sql SQL --table name=path --output-root PATH [--row-key COLUMN] [--timeout-secs N] [--max-attempts N]";
 
@@ -46,6 +53,53 @@ fn usage() -> String {
 struct AttemptReceipt {
     artifact: AttemptArtifact,
     metrics: SplitMetrics,
+}
+
+#[derive(Serialize)]
+struct FailureDetails {
+    code: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<SplitMetrics>,
+}
+
+impl FailureDetails {
+    fn new(
+        error: &DataFusionError,
+        fallback: &'static str,
+        metrics: Option<SplitMetrics>,
+    ) -> Self {
+        // OnError::Raise exposes the LLM backend error as an execution message.
+        let code = match error.find_root() {
+            DataFusionError::Execution(message)
+                if message.starts_with("llm backend failed: rate limited: ") =>
+            {
+                "RATE_LIMITED"
+            }
+            _ => fallback,
+        };
+        Self { code, metrics }
+    }
+}
+
+async fn run_attempt(
+    stage: &PreparedStage,
+    sink: &ParquetSplitSink,
+    split: &Split,
+    failure_metrics: &mut Option<SplitMetrics>,
+) -> Result<AttemptReceipt> {
+    let output = stage
+        .execute_split_with_failure_metrics(split, failure_metrics)
+        .await?;
+    match sink.write_attempt(split, &output.batches).await {
+        Ok(artifact) => Ok(AttemptReceipt {
+            artifact,
+            metrics: output.metrics,
+        }),
+        Err(error) => {
+            *failure_metrics = Some(output.metrics);
+            Err(error)
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -89,12 +143,27 @@ async fn run(command: &str, args: Result<Arguments>) -> Result<()> {
             let job = read_job(&path)?;
             let split = job.split(split_id, attempt_id)?;
             let sink = job.sink(root.as_deref())?;
-            let output = job.worker()?.execute_split(job.stage(), &split).await?;
-            let receipt = AttemptReceipt {
-                artifact: sink.write_attempt(&split, &output.batches).await?,
-                metrics: output.metrics,
-            };
-            write_json(io::stdout().lock(), &receipt)
+            let stage = job.worker()?.prepare_stage(job.stage())?;
+            let mut failure_metrics = None;
+            match run_attempt(&stage, &sink, &split, &mut failure_metrics).await {
+                Ok(receipt) => write_json(io::stdout().lock(), &receipt),
+                Err(error) => {
+                    if std::env::var("DF_DIST_REPORT_ATTEMPT_FAILURE").as_deref()
+                        == Ok("1")
+                    {
+                        let details = FailureDetails::new(
+                            &error,
+                            "command_failed",
+                            failure_metrics,
+                        );
+                        write_json(
+                            io::stdout().lock(),
+                            &serde_json::json!({ "error": details }),
+                        )?;
+                    }
+                    Err(error)
+                }
+            }
         }
         "commit-split" => {
             let path = args.required("--job")?;
@@ -142,6 +211,17 @@ async fn run(command: &str, args: Result<Arguments>) -> Result<()> {
             writer.finish()?;
             writer.into_inner().flush()?;
             Ok(())
+        }
+        "gc-stage" => {
+            let root = args.required("--output-root")?;
+            let dry_run = args.switch("--dry-run")?;
+            args.finish()?;
+            let location = job::Location::parse(&root)?;
+            let ctx = SessionContext::new();
+            location.register_input(&ctx, &mut BTreeSet::new())?;
+            let store = ctx.runtime_env().object_store(&location.store_url()?)?;
+            let report = gc_stage(store, &location.store_path()?, dry_run).await?;
+            write_json(io::stdout().lock(), &report)
         }
         #[cfg(feature = "lake")]
         "backfill-lance" => {
@@ -232,7 +312,10 @@ impl Arguments {
             if !key.starts_with("--") {
                 return plan_err!("Expected a flag beginning with --");
             }
-            if key == "--secrets-stdin" {
+            if matches!(
+                key.as_str(),
+                "--secrets-stdin" | "--dry-run" | "--adaptive-concurrency"
+            ) {
                 parsed.0.entry(key).or_default().push(String::new());
                 continue;
             }

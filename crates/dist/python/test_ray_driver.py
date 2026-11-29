@@ -233,6 +233,7 @@ class RayWorkerTests(unittest.TestCase):
     def test_stdin_payload_uses_only_object_ref_and_child_environment(self):
         public = {
             "AWS_ENDPOINT": "http://host:80",
+            "AWS_COPY_IF_NOT_EXISTS": "header: cf-copy-destination-if-none-match: *",
             "DF_DIST_LLM_BACKEND": "openai",
             "DF_DIST_LLM_PROVIDERS": json.dumps({
                 "qwen-openai": {
@@ -410,6 +411,7 @@ class RayWorkerTests(unittest.TestCase):
     def test_default_payload_inherits_only_worker_settings(self):
         env = {
             "AWS_ENDPOINT": "http://s3.invalid",
+            "AWS_COPY_IF_NOT_EXISTS": "multipart",
             "OPENAI_API_KEY": "fixture-key",
             "DF_DIST_LLM_PROVIDERS": '{"provider":{"api_key_env":"NAMED_KEY"}}',
             "NAMED_KEY": "fixture-named-key",
@@ -426,6 +428,16 @@ class RayWorkerTests(unittest.TestCase):
         with patch("ray_driver.subprocess.run", return_value=result):
             with self.assertRaisesRegex(RuntimeError, r"request failed: \[redacted\]"):
                 _invoke("worker", ["run-split"], payload={"TEST_KEY": "fixture-secret"})
+
+    def test_stateless_failure_preserves_metrics_and_rejects_secret_diagnostics(self):
+        details = {"code": "RATE_LIMITED", "metrics": {"llm_requests": 2}}
+        result = subprocess.CompletedProcess([], 1, json.dumps({"error": details}), "failed fixture-secret")
+        with patch("ray_driver.subprocess.run", return_value=result) as invoke:
+            with self.assertRaisesRegex(RuntimeError, r"failed \[redacted\]") as caught:
+                _invoke("worker", ["run-split"], payload={"TEST_KEY": "fixture-secret"}, report_failure=True)
+        self.assertEqual(invoke.call_args.kwargs["env"]["DF_DIST_REPORT_ATTEMPT_FAILURE"], "1")
+        self.assertEqual(caught.exception.code, "RATE_LIMITED")
+        self.assertEqual(caught.exception.metrics, details["metrics"])
 
     def test_boto3_download_uses_custom_endpoint_region_and_path_style(self):
         boto3 = Mock()

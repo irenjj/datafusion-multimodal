@@ -349,6 +349,97 @@ fn named_providers_plan_together_and_select_the_configured_default() -> Result<(
 }
 
 #[cfg(feature = "ai-http")]
+#[tokio::test]
+async fn run_split_reports_raised_rate_limit_with_request_metrics() -> Result<()> {
+    use std::time::Duration;
+
+    use datafusion::common::runtime::SpawnedTask;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    let dir = tempdir()?;
+    let input = dir.path().join("input");
+    super::input_files(&input)?;
+    let job = dir.path().join("job.json");
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}/v1", listener.local_addr()?);
+    let providers = json!({
+        "default": {"base_url": base_url, "api_key_env": "DF_DIST_TEST_429_KEY"}
+    });
+    let command = || {
+        let mut cmd = worker();
+        cmd.env("DF_DIST_LLM_PROVIDERS", providers.to_string())
+            .env_remove("DF_DIST_LLM_PROVIDER")
+            .env("DF_DIST_TEST_429_KEY", "loopback")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("no_proxy", "127.0.0.1");
+        cmd
+    };
+    successful(
+        command()
+            .args([
+                "plan",
+                "--sql",
+                r#"SELECT llm(CAST(id AS VARCHAR), 'test-model',
+                    '{"on_error":"raise","max_retries":0}') AS label FROM t"#,
+                "--table",
+                &format!("t={}", input.join("7.parquet").display()),
+            ])
+            .arg("--output-root")
+            .arg(dir.path().join("output"))
+            .arg("--out")
+            .arg(&job)
+            .output()?,
+    );
+
+    let mut run = command();
+    run.args(["run-split", "--job"])
+        .arg(&job)
+        .args(["--split-id", "0", "--attempt-id", "0"])
+        .env("DF_DIST_REPORT_ATTEMPT_FAILURE", "1");
+    let respond = async {
+        let (socket, _) = listener.accept().await?;
+        let mut request = BufReader::new(socket);
+        let mut line = String::new();
+        request.read_line(&mut line).await?;
+        assert_eq!(line.trim_end(), "POST /v1/chat/completions HTTP/1.1");
+        let mut length = None;
+        loop {
+            line.clear();
+            assert_ne!(request.read_line(&mut line).await?, 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("content-length") {
+                length = Some(value.trim().parse::<usize>()?);
+            }
+        }
+        request.read_exact(&mut vec![0; length.unwrap()]).await?;
+        request
+            .get_mut()
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (response, output) = tokio::join!(
+        tokio::time::timeout(Duration::from_secs(15), respond),
+        SpawnedTask::spawn_blocking(move || run.output()),
+    );
+    let output = output??;
+    response??;
+    assert!(!output.status.success(), "{output:?}");
+    let receipt: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!("failed attempt did not report JSON ({error}): {output:?}")
+    });
+    assert_eq!(receipt["error"]["code"], "RATE_LIMITED", "{output:?}");
+    assert_eq!(receipt["error"]["metrics"]["llm_requests"], 1);
+    Ok(())
+}
+
+#[cfg(feature = "ai-http")]
 #[test]
 fn invalid_named_provider_settings_are_redacted() -> Result<()> {
     let dir = tempdir()?;

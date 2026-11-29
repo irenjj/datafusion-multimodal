@@ -33,6 +33,7 @@ mod tests;
 use routing::Routing;
 
 pub(crate) const CHECKPOINT_SCHEMA: &str = "df-checkpoint-v1";
+pub(crate) const CHECKPOINT_FILE: &str = "COMMITTED.json";
 pub(crate) const MANIFEST_SCHEMA: &str = "df-stage-manifest-v1";
 pub(crate) const MANIFEST_FILE: &str = "STAGE_MANIFEST.json";
 pub(crate) const DATA_FILE: &str = "data.parquet";
@@ -505,11 +506,7 @@ impl ParquetSplitSink {
     }
 
     fn checkpoint_path(&self, split: &Split) -> Path {
-        self.stage_root
-            .clone()
-            .join("splits")
-            .join(split.fingerprint.as_str())
-            .join("COMMITTED.json")
+        checkpoint_path(&self.stage_root, &split.fingerprint)
     }
 
     fn stage_path(&self, relative_path: &str) -> Path {
@@ -621,7 +618,7 @@ pub(crate) async fn write_immutable(
     Ok(())
 }
 
-async fn verify_sha256(
+pub(crate) async fn verify_sha256(
     store: &dyn ObjectStore,
     path: &Path,
     expected: &str,
@@ -688,6 +685,14 @@ pub(crate) fn stage_path(stage_root: &Path, relative_path: &str) -> Path {
         .fold(stage_root.clone(), |path, part| path.join(part))
 }
 
+pub(crate) fn checkpoint_path(stage_root: &Path, split_fingerprint: &str) -> Path {
+    stage_root
+        .clone()
+        .join("splits")
+        .join(split_fingerprint)
+        .join(CHECKPOINT_FILE)
+}
+
 fn validate_inventory(splits: &[Split]) -> Result<()> {
     let mut ids = BTreeSet::new();
     let mut fingerprints = BTreeSet::new();
@@ -709,7 +714,7 @@ pub(crate) fn attempt_path(split_id: u64, attempt_id: u32, filename: &str) -> St
     format!("attempts/{}/{filename}", attempt_dir(split_id, attempt_id))
 }
 
-fn parse_attempt_dir(name: &str) -> Option<(u64, u32)> {
+pub(crate) fn parse_attempt_dir(name: &str) -> Option<(u64, u32)> {
     let (split, attempt) = name.strip_prefix("split-")?.split_once("-attempt-")?;
     let split_id = u64::from_str_radix(split, 16).ok()?;
     let attempt_id = u32::from_str_radix(attempt, 16).ok()?;

@@ -93,7 +93,25 @@ impl PreparedStage {
     /// Drain the whole single-partition stream before reporting this attempt.
     pub async fn execute_split(&self, split: &Split) -> Result<SplitOutput> {
         let plan = bind_split_to_template(self, split)?;
-        self.execute_bound_split(split, plan).await
+        self.execute_bound_split(split, plan, None).await
+    }
+
+    /// Drain the split and capture available metrics if execution fails.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// This is not a public API and is for internal use only; see [API policy] for details.
+    ///
+    /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+    #[doc(hidden)]
+    pub async fn execute_split_with_failure_metrics(
+        &self,
+        split: &Split,
+        failure_metrics: &mut Option<SplitMetrics>,
+    ) -> Result<SplitOutput> {
+        let plan = bind_split_to_template(self, split)?;
+        self.execute_bound_split(split, plan, Some(failure_metrics))
+            .await
     }
 
     /// Verify a claimed split, start its lease, and drain its single partition.
@@ -111,18 +129,31 @@ impl PreparedStage {
         let plan = bind_split_to_template(self, split)?;
         queue.validate_plan(plan.as_ref(), &self.codecs.physical)?;
         queue.start(token)?;
-        self.execute_bound_split(split, plan).await
+        self.execute_bound_split(split, plan, None).await
     }
 
     async fn execute_bound_split(
         &self,
         split: &Split,
         plan: Arc<dyn ExecutionPlan>,
+        failure_metrics: Option<&mut Option<SplitMetrics>>,
     ) -> Result<SplitOutput> {
-        let batches: Vec<_> = plan
+        let result = plan
             .execute(0, Arc::clone(&self.task_ctx))?
             .try_collect()
-            .await?;
+            .await;
+        let batches: Vec<_> = match result {
+            Ok(batches) => batches,
+            Err(error) => {
+                if let Some(failure_metrics) = failure_metrics {
+                    let mut metrics = SplitMetrics::default();
+                    if collect_metrics(plan.as_ref(), &mut metrics).is_ok() {
+                        *failure_metrics = Some(metrics);
+                    }
+                }
+                return Err(error);
+            }
+        };
         let mut metrics = SplitMetrics {
             output_rows: batches.iter().map(|batch| batch.num_rows()).sum(),
             ..Default::default()

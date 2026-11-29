@@ -225,12 +225,29 @@ pub(super) async fn cli(mut args: Arguments) -> Result<()> {
     let address = args.flag("--ray-address")?;
     let pool = args.flag("--pool-size")?;
     let concurrency = args.flag("--concurrency")?;
+    let adaptive = args.switch("--adaptive-concurrency")?;
+    let rate_limits = [
+        ("--max-global-inflight", args.flag("--max-global-inflight")?),
+        (
+            "--max-splits-per-minute",
+            args.flag("--max-splits-per-minute")?,
+        ),
+        ("--max-rpm", args.flag("--max-rpm")?),
+        ("--max-tpm", args.flag("--max-tpm")?),
+        ("--adaptive-cooldown", args.flag("--adaptive-cooldown")?),
+        (
+            "--adaptive-increase-every",
+            args.flag("--adaptive-increase-every")?,
+        ),
+    ];
+    let has_rate_limits =
+        adaptive || rate_limits.iter().any(|(_, value)| value.is_some());
     let driver = args.flag("--ray-driver")?;
     let worker = args.flag("--worker")?;
     let secrets = args.switch("--secrets-stdin")?;
     args.finish()?;
     let mode = execution_mode.as_deref().unwrap_or_else(|| {
-        if address.is_some() || pool.is_some() {
+        if address.is_some() || pool.is_some() || has_rate_limits {
             "actor"
         } else {
             "local"
@@ -239,7 +256,12 @@ pub(super) async fn cli(mut args: Arguments) -> Result<()> {
     if !matches!(mode, "local" | "actor" | "task") {
         return plan_err!("--execution-mode must be local, actor or task");
     }
-    if mode == "local" && (address.is_some() || pool.is_some() || concurrency.is_some()) {
+    if mode == "local"
+        && (address.is_some()
+            || pool.is_some()
+            || concurrency.is_some()
+            || has_rate_limits)
+    {
         return plan_err!("Ray scheduling options require actor or task execution");
     }
     if mode == "local" && !secrets && worker.is_none() {
@@ -279,10 +301,16 @@ pub(super) async fn cli(mut args: Arguments) -> Result<()> {
         ("--ray-address", address),
         ("--pool-size", pool),
         ("--concurrency", concurrency),
-    ] {
+    ]
+    .into_iter()
+    .chain(rate_limits)
+    {
         if let Some(value) = value {
             command.arg(format!("{flag}={value}"));
         }
+    }
+    if adaptive {
+        command.arg("--adaptive-concurrency");
     }
     if let Some(worker) = worker {
         command.arg(format!("--worker={worker}"));
