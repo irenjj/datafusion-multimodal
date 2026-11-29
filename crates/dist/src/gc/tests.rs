@@ -3,8 +3,10 @@
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
 use datafusion::arrow::array::Int64Array;
+use datafusion::arrow::ipc::writer::StreamWriter;
 use datafusion::arrow::record_batch::RecordBatch;
 use object_store::memory::InMemory;
+use serde_json::{Value, json};
 
 use crate::sink::{
     ArtifactFiles, BackfillOrder, CHECKPOINT_SCHEMA, LakeSplitSource, MANIFEST_FILE,
@@ -101,7 +103,13 @@ async fn gc_can_repeat_after_a_write_between_listing_and_deletion() -> Result<()
         .put(&attempt_path(0, 1, DATA_FILE), b"orphan")
         .await?;
     let store = fixture.store.as_ref();
-    let stage = load_manifest(store, &fixture.stage).await?;
+    let stage = load_stage(
+        store,
+        &fixture.stage,
+        fixture.stage.clone(),
+        StageKind::Parquet,
+    )
+    .await?;
     let (mut report, candidates) = discover_orphans(store, &stage).await?;
     let late = fixture.put(&attempt_path(0, 2, DATA_FILE), b"late").await?;
 
@@ -236,5 +244,151 @@ async fn gc_preserves_replay_workspaces_and_markers_from_losing_attempts() -> Re
         "{error}"
     );
     fixture.store.head(&data).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn gc_mixed_root_validates_all_stages_before_deleting() -> Result<()> {
+    let root = Path::from("dag-run");
+    let map = root.clone().join("stage-0000000000000001");
+    let parquet = Fixture::new(root.clone().join("stage-0000000000000000")).await?;
+    parquet.publish(&parquet.checkpoint).await?;
+    let store = &parquet.store;
+    let parquet_orphan = parquet.put(&attempt_path(0, 1, DATA_FILE), b"data").await?;
+    let parquet_skip = parquet
+        .put(&attempt_path(0, 1, "shuffle.arrow"), b"skip")
+        .await?;
+
+    let batch = RecordBatch::try_from_iter([(
+        "id",
+        Arc::new(Int64Array::from_iter_values(0..192)) as _,
+    )])?;
+    let schema = batch.schema();
+    let mut ipc = Vec::new();
+    let mut writer = StreamWriter::try_new(&mut ipc, &schema)?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    drop(writer);
+    let mut segments = Vec::new();
+    let mut slices = Vec::new();
+    let mut winner_paths = Vec::new();
+    for (index, bytes) in ipc.chunks(1024).enumerate() {
+        let relative = attempt_path(0, 0, &format!("shuffle-{index:04x}.arrow"));
+        let path = stage_path(&map, &relative);
+        store.put(&path, bytes.to_vec().into()).await?;
+        segments.push(json!({"object_path": relative, "len": bytes.len(), "sha256": checksum(bytes)}));
+        slices.push(json!({
+            "segment_idx": index, "offset": 0, "len": bytes.len(),
+            "rows": if (index + 1) * 1024 >= ipc.len() { 192 } else { 0 },
+            "sha256": checksum(bytes),
+        }));
+        winner_paths.push(path);
+    }
+    let manifest_path = map.clone().join("SHUFFLE_MANIFEST.json");
+    let manifest = json!({
+        "schema_version": 2, "upstream_plan_fingerprint": "b".repeat(64), "schema": schema,
+        "partitions": 1, "partitioning": "gather", "ordering": [],
+        "winners": [{
+            "split_id": 0, "attempt_id": 0, "total_len": ipc.len(), "sha256": checksum(&ipc),
+            "segments": segments,
+            "partitions": [{"offset": 0, "len": ipc.len(), "rows": 192, "sha256": checksum(&ipc), "slices": slices}],
+        }],
+    });
+    let mut orphans = vec![parquet_orphan];
+    for relative in [
+        attempt_path(0, 1, "shuffle.arrow"),
+        attempt_path(0, 1, "shuffle-0000.arrow"),
+        attempt_path(1, 2, "shuffle-0003.arrow"),
+        attempt_path(1, 2, DATA_FILE),
+        attempt_path(1, 2, DLQ_FILE),
+    ] {
+        let path = stage_path(&map, &relative);
+        store.put(&path, b"orphan".to_vec().into()).await?;
+        orphans.push(path);
+    }
+    let mut preserved = vec![parquet_skip];
+    for relative in [
+        "attempts/split-0000000000000000-attempt-0001/shuffle-notes.arrow",
+        "attempts/split-0000000000000000-attempt-0001/shuffle-10000.arrow",
+        "attempts/split-0000000000000000-attempt-0001/shuffle-000F.arrow",
+        "attempts/split-0000000000000000-attempt-10000/shuffle-0000.arrow",
+        "attempts/split-0-attempt-0001/shuffle-0000.arrow",
+        "attempts/split-0000000000000000-attempt-0001/nested/shuffle-0000.arrow",
+        "_replay/0000/attempts/split-0000000000000000-attempt-0001/shuffle-0000.arrow",
+    ] {
+        let path = stage_path(&map, relative);
+        store.put(&path, b"preserve".to_vec().into()).await?;
+        preserved.push(path);
+    }
+    for relative in [
+        "unpublished/attempts/split-0000000000000000-attempt-0001/shuffle.arrow",
+        "_replay/SHUFFLE_MANIFEST.json",
+        "_replay/stage-0000000000000009/SHUFFLE_MANIFEST.json",
+        "unrelated/nested/SHUFFLE_MANIFEST.json",
+    ] {
+        let path = stage_path(&root, relative);
+        store.put(&path, b"preserve".to_vec().into()).await?;
+        preserved.push(path);
+    }
+
+    let mut invalid = manifest.clone();
+    invalid["winners"][0]["segments"][1]["sha256"] = Value::String("0".repeat(64));
+    store
+        .put(&manifest_path, json_bytes(&invalid)?.into())
+        .await?;
+    let err = gc_stage(store.clone(), &root, false)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains(map.as_ref()) && err.contains("checksum"),
+        "{err}"
+    );
+    for path in &orphans {
+        store.head(path).await?;
+    }
+
+    store
+        .put(&manifest_path, json_bytes(&manifest)?.into())
+        .await?;
+    let dry = gc_stage(store.clone(), &root, true).await?;
+    assert_eq!(dry.stage_count, 2);
+    assert_eq!(
+        (
+            dry.candidate_objects,
+            dry.deleted_objects,
+            dry.skipped,
+            dry.replay_bytes
+        ),
+        (6, 0, 7, 8)
+    );
+    for path in &orphans {
+        store.head(path).await?;
+    }
+    let collected = gc_stage(store.clone(), &root, false).await?;
+    assert_eq!(
+        (collected.deleted_objects, collected.retained_objects),
+        (6, 7)
+    );
+    assert_eq!(collected.candidate_paths, dry.candidate_paths);
+    for path in orphans {
+        assert!(
+            matches!(store.head(&path).await, Err(StoreError::NotFound { .. })),
+            "{path}"
+        );
+    }
+    for path in preserved
+        .into_iter()
+        .chain(winner_paths)
+        .chain([manifest_path])
+    {
+        store.head(&path).await?;
+    }
+    assert_eq!(
+        gc_stage(store.clone(), &root, false)
+            .await?
+            .candidate_objects,
+        0
+    );
     Ok(())
 }
