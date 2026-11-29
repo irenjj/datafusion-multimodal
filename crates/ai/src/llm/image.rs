@@ -4,19 +4,45 @@
 
 use std::borrow::Cow;
 use std::io::{Read, Take, Write};
+use std::ops::Range;
 
 use datafusion_common::{Result, exec_datafusion_err, exec_err};
 use datafusion_common_runtime::SpawnedTask;
 use flate2::{Compression, bufread::ZlibDecoder, write::ZlibEncoder};
 
+use super::CancellationToken;
 use super::options::{ImageOutputFormat, ImageResizeFallback, LlmOptions};
+use super::transform::check_cancelled;
 use crate::ResolvedMedia;
 
 mod jpeg;
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-const PNG_MIME: &str = "image/png";
-const MAX_PIXELS: u64 = 64 << 20;
+pub(super) const PNG_MIME: &str = "image/png";
+pub(super) const JPEG_MIME: &str = jpeg::MIME;
+pub(super) const MAX_PIXELS: u64 = 64 << 20;
+
+pub(super) fn detect_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(PNG_SIGNATURE) {
+        Some(PNG_MIME)
+    } else if bytes.starts_with(b"\xff\xd8") {
+        Some(JPEG_MIME)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else if bytes.get(4..8) == Some(b"ftyp") && bytes.len() >= 16 {
+        match bytes.get(8..12) {
+            Some(b"avif" | b"avis") => Some("image/avif"),
+            Some(b"heic" | b"heix" | b"mif1" | b"msf1") => Some("image/heif"),
+            Some(b"M4A " | b"M4B ") => Some("audio/mp4"),
+            Some(b"qt  ") => Some("video/quicktime"),
+            _ => Some("video/mp4"),
+        }
+    } else {
+        None
+    }
+}
 
 #[derive(Debug)]
 enum ImageDecision<'a> {
@@ -174,7 +200,11 @@ fn inspect(bytes: &[u8], max_media_bytes: u64) -> Result<ImageDecision<'_>> {
     Ok(ImageDecision::Passthrough { mime, format })
 }
 
-fn checked_pixels(width: u32, height: u32, max_media_bytes: u64) -> Result<u64> {
+pub(super) fn checked_pixels(
+    width: u32,
+    height: u32,
+    max_media_bytes: u64,
+) -> Result<u64> {
     let limit = MAX_PIXELS.min(max_media_bytes);
     let pixels = u64::from(width)
         .checked_mul(u64::from(height))
@@ -415,6 +445,12 @@ impl Raster {
 enum Scanlines<'a> {
     Png(PngRows<'a>),
     Decoded(std::slice::ChunksExact<'a, u8>),
+    Region {
+        rows: Box<Self>,
+        columns: Range<usize>,
+        trailing: usize,
+        cancel: &'a CancellationToken,
+    },
 }
 
 impl Scanlines<'_> {
@@ -424,6 +460,15 @@ impl Scanlines<'_> {
             Self::Decoded(rows) => rows
                 .next()
                 .ok_or_else(|| exec_datafusion_err!("invalid JPEG scanline count")),
+            Self::Region {
+                rows,
+                columns,
+                cancel,
+                ..
+            } => {
+                check_cancelled(cancel)?;
+                Ok(&rows.read()?[columns.clone()])
+            }
         }
     }
 
@@ -431,6 +476,19 @@ impl Scanlines<'_> {
         match self {
             Self::Png(rows) => rows.finish(),
             Self::Decoded(_) => Ok(()),
+            Self::Region {
+                mut rows,
+                trailing,
+                cancel,
+                ..
+            } => {
+                for _ in 0..trailing {
+                    check_cancelled(cancel)?;
+                    rows.read()?;
+                }
+                check_cancelled(cancel)?;
+                rows.finish()
+            }
         }
     }
 }
@@ -462,15 +520,15 @@ fn transcode(
     }
     Ok((
         PNG_MIME,
-        Some(encode_png(source, output, rows, transparency)?),
+        Some(encode_png(output, |write_row| {
+            resample_rows(source, output, rows, transparency, write_row)
+        })?),
     ))
 }
 
 fn encode_png(
-    source: Raster,
     output: Raster,
-    rows: Scanlines<'_>,
-    transparency: Option<[u8; 3]>,
+    write_rows: impl FnOnce(&mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()>,
 ) -> Result<Vec<u8>> {
     let mut png = PNG_SIGNATURE.to_vec();
     let mut header = [0; 13];
@@ -484,7 +542,7 @@ fn encode_png(
     let idat_start = png.len();
     png.extend_from_slice(b"\0\0\0\0IDAT");
     let mut encoder = ZlibEncoder::new(png, Compression::new(6));
-    resample_rows(source, output, rows, transparency, |row| {
+    write_rows(&mut |row| {
         encoder.write_all(&[0])?;
         encoder.write_all(row)?;
         Ok(())
@@ -497,6 +555,187 @@ fn encode_png(
     png.extend_from_slice(&crc.to_be_bytes());
     append_png_chunk(&mut png, b"IEND", &[]);
     Ok(png)
+}
+
+/// An inspected PNG or a bounded decoded JPEG. PNG pixels are read by scanline.
+pub(super) struct TransformImage<'a> {
+    raster: Raster,
+    data: TransformImageData<'a>,
+}
+
+enum TransformImageData<'a> {
+    Png(Png<'a>),
+    Jpeg(Vec<u8>),
+}
+
+impl<'a> TransformImage<'a> {
+    pub(super) fn read(bytes: &'a [u8], decoded_limit: u64) -> Result<Self> {
+        let (raster, data) = match inspect(bytes, decoded_limit)? {
+            ImageDecision::Png(png) => (png.raster, TransformImageData::Png(png)),
+            ImageDecision::Jpeg(raster) => {
+                let pixel_bytes =
+                    (raster.width * raster.height * raster.color.channels()) as u64;
+                if pixel_bytes > decoded_limit {
+                    return exec_err!("JPEG decoded pixels exceed {decoded_limit} bytes");
+                }
+                let pixels =
+                    jpeg::decode(bytes, raster, decoded_limit)?.ok_or_else(|| {
+                        exec_datafusion_err!("unsupported JPEG color or coding process")
+                    })?;
+                (raster, TransformImageData::Jpeg(pixels))
+            }
+            ImageDecision::Passthrough { format, .. } => {
+                return exec_err!("image transforms do not support {format}");
+            }
+        };
+        Ok(Self { raster, data })
+    }
+
+    pub(super) fn dimensions(&self) -> (usize, usize) {
+        (self.raster.width, self.raster.height)
+    }
+
+    fn scanlines(&self) -> (Scanlines<'_>, Option<[u8; 3]>) {
+        match &self.data {
+            TransformImageData::Png(png) => {
+                (Scanlines::Png(png.rows()), png.transparency)
+            }
+            TransformImageData::Jpeg(pixels) => (
+                Scanlines::Decoded(
+                    pixels.chunks_exact(self.raster.width * self.raster.color.channels()),
+                ),
+                None,
+            ),
+        }
+    }
+
+    pub(super) fn encode(
+        &self,
+        region: Option<(Range<usize>, Range<usize>)>,
+        max_edge: usize,
+        to_jpeg: bool,
+        quality: u8,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        let (source, rows, transparency) = self.region_scanlines(region, cancel)?;
+        let (_, encoded) = transcode(
+            source,
+            source.downsample(max_edge),
+            rows,
+            transparency,
+            to_jpeg,
+            quality,
+        )?;
+        encoded.ok_or_else(|| exec_datafusion_err!("image encoder produced no bytes"))
+    }
+
+    pub(super) fn validate(&self, cancel: &CancellationToken) -> Result<()> {
+        check_cancelled(cancel)?;
+        if let TransformImageData::Png(png) = &self.data {
+            let mut rows = png.rows();
+            for _ in 0..self.raster.height {
+                check_cancelled(cancel)?;
+                rows.read(false)?;
+            }
+            rows.finish()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn fit_rgb(
+        &self,
+        edge: usize,
+        background: [u8; 3],
+        cancel: &CancellationToken,
+        mut write_row: impl FnMut(usize, usize, usize, &[u8]),
+    ) -> Result<()> {
+        let (source, rows, transparency) = self.region_scanlines(None, cancel)?;
+        let mut output = source.downsample(edge);
+        if transparency.is_some() {
+            output.color = output.color.with_alpha();
+        }
+        let mut y = (edge - output.height) / 2;
+        let x = (edge - output.width) / 2;
+        let mut rgb = vec![0; output.width * 3];
+        resample_rows(source, output, rows, transparency, |row| {
+            for (input, output_pixel) in row
+                .chunks_exact(output.color.channels())
+                .zip(rgb.as_chunks_mut::<3>().0)
+            {
+                let alpha = if output.color.has_alpha() {
+                    u64::from(input[output.color.color_channels()])
+                } else {
+                    255
+                };
+                for (channel, value) in output_pixel.iter_mut().enumerate() {
+                    let foreground =
+                        input[channel.min(output.color.color_channels() - 1)];
+                    *value = rounded_average(
+                        u64::from(foreground) * alpha
+                            + u64::from(background[channel]) * (255 - alpha),
+                        255,
+                    );
+                }
+            }
+            write_row(x, y, output.width, &rgb);
+            y += 1;
+            Ok(())
+        })
+    }
+
+    fn region_scanlines<'b>(
+        &'b self,
+        region: Option<(Range<usize>, Range<usize>)>,
+        cancel: &'b CancellationToken,
+    ) -> Result<(Raster, Scanlines<'b>, Option<[u8; 3]>)> {
+        check_cancelled(cancel)?;
+        let (mut rows, transparency) = self.scanlines();
+        let source = self.raster;
+        let (x, y) = region.unwrap_or((0..source.width, 0..source.height));
+        for _ in 0..y.start {
+            check_cancelled(cancel)?;
+            rows.read()?;
+        }
+        let channels = source.color.channels();
+        Ok((
+            Raster {
+                width: x.len(),
+                height: y.len(),
+                color: source.color,
+            },
+            Scanlines::Region {
+                rows: Box::new(rows),
+                columns: (x.start * channels)..(x.end * channels),
+                trailing: source.height - y.end,
+                cancel,
+            },
+            transparency,
+        ))
+    }
+}
+
+pub(super) fn encode_rgb(
+    width: u32,
+    height: u32,
+    pixels: &[u8],
+    to_jpeg: bool,
+    quality: u8,
+) -> Result<Vec<u8>> {
+    let raster = Raster {
+        width: width as usize,
+        height: height as usize,
+        color: PngColor::Rgb,
+    };
+    if to_jpeg {
+        jpeg::encode(raster, pixels, quality)
+    } else {
+        encode_png(raster, |write_row| {
+            for row in pixels.chunks_exact(raster.width * 3) {
+                write_row(row)?;
+            }
+            Ok(())
+        })
+    }
 }
 
 fn resample_rows(
@@ -681,3 +920,12 @@ fn crc32(data: &[u8]) -> u32 {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "session"))]
+pub(super) fn panicking_jpeg_fixture() -> Vec<u8> {
+    [
+        include_bytes!("../../tests/fixtures/vision.jpeg").as_slice(),
+        tests::PANIC_SUFFIX,
+    ]
+    .concat()
+}

@@ -184,6 +184,12 @@ impl LlmBackend for OpenAiHttpBackend {
         let use_objects = request.inputs.iter().any(|input| !input.media.is_empty());
         let (inputs, submitted) =
             HttpRows::prepare(request.inputs.into_iter().map(|input| {
+                if input.media.iter().any(is_mp4) {
+                    return Ok(Value::Array(media_blocks(
+                        input.text.as_deref(),
+                        &input.media,
+                    )));
+                }
                 let image = single_image(&input.media)?;
                 if input.text.is_none() && image.is_none() {
                     return Err(permanent(
@@ -337,6 +343,29 @@ fn image_data_uri(image: &ResolvedMedia) -> String {
     format!("data:{mime};base64,{}", base64(&image.bytes))
 }
 
+fn is_mp4(media: &ResolvedMedia) -> bool {
+    media
+        .mime
+        .as_deref()
+        .is_some_and(|mime| mime.eq_ignore_ascii_case("video/mp4"))
+}
+
+fn media_blocks(text: Option<&str>, media: &[ResolvedMedia]) -> Vec<Value> {
+    let mut blocks = Vec::with_capacity(usize::from(text.is_some()) + media.len());
+    if let Some(text) = text {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    blocks.extend(media.iter().map(|media| {
+        let kind = if is_mp4(media) {
+            "video_url"
+        } else {
+            "image_url"
+        };
+        json!({"type": kind, (kind): {"url": image_data_uri(media)}})
+    }));
+    blocks
+}
+
 fn build_body(
     request: LlmRequest,
 ) -> std::result::Result<Map<String, Value>, LlmBackendError> {
@@ -389,15 +418,8 @@ fn build_body(
     if let Some(system) = system {
         messages.push(json!({"role": "system", "content": system}));
     }
-    let content = if let Some(images) = media {
-        let mut blocks = Vec::with_capacity(1 + images.len());
-        blocks.push(json!({"type": "text", "text": prompt}));
-        blocks.extend(images.iter().map(|image| {
-            json!({"type": "image_url", "image_url": {
-                "url": image_data_uri(image),
-            }})
-        }));
-        Value::Array(blocks)
+    let content = if let Some(media) = media {
+        Value::Array(media_blocks(Some(prompt), media))
     } else {
         json!(prompt)
     };

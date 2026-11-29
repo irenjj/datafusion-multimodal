@@ -20,6 +20,9 @@ use datafusion_expr::{
 
 use crate::MediaRefType;
 
+pub(crate) mod clip;
+pub(crate) mod clip_op;
+
 const DEFAULT_FRAMES: usize = 16;
 const MAX_FRAMES: usize = 1024;
 const MAX_SAMPLES: usize = 16 << 20;
@@ -279,6 +282,22 @@ struct Atom<'a> {
 
 impl<'a> Atom<'a> {
     fn take(bytes: &'a [u8]) -> Result<(Self, &'a [u8])> {
+        let (kind, size, header) = Self::header(bytes, bytes.len() as u64)?;
+        let size = usize::try_from(size)
+            .map_err(|_| exec_datafusion_err!("MP4 box size does not fit in memory"))?;
+        let Some((contents, rest)) = bytes.split_at_checked(size) else {
+            return exec_err!("MP4 box size exceeds its containing buffer");
+        };
+        Ok((
+            Self {
+                kind,
+                body: &contents[header..],
+            },
+            rest,
+        ))
+    }
+
+    fn header(bytes: &'a [u8], remaining: u64) -> Result<(&'a BoxType, u64, usize)> {
         let Some((size, bytes_after_size)) = bytes.split_first_chunk::<4>() else {
             return exec_err!("truncated MP4 box size");
         };
@@ -286,7 +305,7 @@ impl<'a> Atom<'a> {
             return exec_err!("truncated MP4 box type");
         };
         let (size, header) = match u32::from_be_bytes(*size) {
-            0 => (bytes.len() as u64, 8),
+            0 => (remaining, 8),
             1 => {
                 let Some(size) = body.first_chunk::<8>() else {
                     return exec_err!("truncated MP4 box largesize");
@@ -296,15 +315,13 @@ impl<'a> Atom<'a> {
             size => (u64::from(size), 8),
         };
         let header = header + if kind == b"uuid" { 16 } else { 0 };
-        let size = usize::try_from(size)
-            .map_err(|_| exec_datafusion_err!("MP4 box size does not fit in memory"))?;
-        let Some((contents, rest)) = bytes.split_at_checked(size) else {
+        if size < header as u64 {
+            return exec_err!("MP4 box size is smaller than its header");
+        }
+        if size > remaining {
             return exec_err!("MP4 box size exceeds its containing buffer");
-        };
-        let body = contents.get(header..).ok_or_else(|| {
-            exec_datafusion_err!("MP4 box size is smaller than its header")
-        })?;
-        Ok((Self { kind, body }, rest))
+        }
+        Ok((kind, size, header))
     }
 }
 
@@ -313,8 +330,10 @@ enum Container {
     Root,
     Movie,
     Track,
+    Edit,
     Media,
     MediaInfo,
+    DataInfo,
     Samples,
 }
 
@@ -589,16 +608,7 @@ fn select_samples(
     max_frames: usize,
 ) -> Result<Vec<usize>> {
     if let Some(sync) = sync {
-        let mut previous = 0;
-        for &entry in sync {
-            let sample = u32::from_be_bytes(entry) as usize;
-            if sample <= previous || sample > count {
-                return exec_err!(
-                    "MP4 sync sample numbers must increase and refer to existing samples"
-                );
-            }
-            previous = sample;
-        }
+        validate_sync_samples(count, sync)?;
     }
     let total = sync.map_or(count, <[_]>::len);
     let selected = total.min(max_frames);
@@ -624,11 +634,30 @@ fn select_samples(
         .collect()
 }
 
+fn validate_sync_samples(count: usize, sync: &[[u8; 4]]) -> Result<()> {
+    let mut previous = 0;
+    for &entry in sync {
+        let sample = u32::from_be_bytes(entry) as usize;
+        if sample <= previous || sample > count {
+            return exec_err!(
+                "MP4 sync sample numbers must increase and refer to existing samples"
+            );
+        }
+        previous = sample;
+    }
+    Ok(())
+}
+
 fn first_chunk(entry: &[u8; 12]) -> Result<usize> {
     word(entry)?
         .checked_sub(1)
         .map(|index| index as usize)
         .ok_or_else(|| exec_datafusion_err!("MP4 first_chunk must start at one"))
+}
+
+struct SampleLocation {
+    range: Range<u64>,
+    description: u32,
 }
 
 fn chunk_ranges(
@@ -637,10 +666,11 @@ fn chunk_ranges(
     description_count: usize,
     sample_count: usize,
     sizes: Sizes<'_>,
-    selected: Vec<usize>,
-) -> Result<Vec<Range<u64>>> {
+    selected: impl ExactSizeIterator<Item = usize>,
+    media_data: Option<&[Range<u64>]>,
+) -> Result<Vec<SampleLocation>> {
     let mut ranges = Vec::with_capacity(selected.len());
-    let mut selected = selected.into_iter().peekable();
+    let mut selected = selected.peekable();
     let mut sample = 0usize;
     let mut first = 0usize;
     let mut runs = samples_to_chunks.iter().peekable();
@@ -657,8 +687,8 @@ fn chunk_ranges(
             );
         }
         let per_chunk = word(&run[4..])? as usize;
-        let description = word(&run[8..])? as usize;
-        if per_chunk == 0 || !(1..=description_count).contains(&description) {
+        let description = word(&run[8..])?;
+        if per_chunk == 0 || !(1..=description_count).contains(&(description as usize)) {
             return exec_err!("invalid MP4 sample-to-chunk entry");
         }
         for chunk in first..end {
@@ -671,16 +701,28 @@ fn chunk_ranges(
                     )
                 })?;
             let mut offset = chunks.offset(chunk)?;
+            let chunk_start = offset;
             while let Some(index) = selected.next_if(|&index| index < sample_end) {
                 let start = sizes.advance(offset, sample..index)?;
                 sample = index
                     .checked_add(1)
                     .ok_or_else(|| exec_datafusion_err!("MP4 sample index overflow"))?;
                 offset = sizes.advance(start, index..sample)?;
-                ranges.push(start..offset);
+                ranges.push(SampleLocation {
+                    range: start..offset,
+                    description,
+                });
             }
             // Include unselected samples in overflow checks, even after the last selection.
-            sizes.advance(offset, sample..sample_end)?;
+            let chunk_end = sizes.advance(offset, sample..sample_end)?;
+            if let Some(media_data) = media_data {
+                let index = media_data.partition_point(|mdat| mdat.end <= chunk_start);
+                if !media_data.get(index).is_some_and(|mdat| {
+                    mdat.start <= chunk_start && chunk_end <= mdat.end
+                }) {
+                    return exec_err!("MP4 chunk byte range is outside its mdat payload");
+                }
+            }
             sample = sample_end;
         }
         first = end;
@@ -727,9 +769,13 @@ fn keyframe_ranges(
         description_count,
         count,
         sizes,
-        selected,
+        selected.into_iter(),
+        None,
     )?;
-    Ok((mime, ranges))
+    Ok((
+        mime,
+        ranges.into_iter().map(|sample| sample.range).collect(),
+    ))
 }
 
 #[cfg(test)]

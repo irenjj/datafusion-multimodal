@@ -14,15 +14,17 @@ use arrow::array::{
     Float32Array, Float32Builder, LargeStringArray, StringArray, StringBuilder,
     StringViewArray, StructArray, UInt64Array, new_null_array,
 };
-use arrow::compute::{interleave, take};
-use arrow::datatypes::{DataType, SchemaRef, UInt64Type};
+use arrow::compute::{interleave, is_not_null, nullif, take};
+use arrow::datatypes::{DataType, Fields, SchemaRef, UInt64Type};
 use arrow::record_batch::RecordBatch;
+use bytes::Bytes;
 use futures::stream::{FuturesUnordered, Stream, StreamExt, TryStreamExt, iter, once};
 use tokio::sync::{Semaphore, mpsc};
 use url::Url;
 
 use datafusion_common::{Result, exec_datafusion_err, exec_err, internal_err, plan_err};
 use datafusion_execution::SendableRecordBatchStream;
+use datafusion_execution::config::SessionConfig;
 use datafusion_physical_expr::PhysicalExpr;
 use datafusion_physical_plan::RecordBatchStream;
 use datafusion_physical_plan::metrics::{
@@ -41,9 +43,7 @@ use super::{
     LlmRerankDocument, LlmRerankRequest, LlmResponse, LlmUsage, MediaPlan, OnError,
     SchemaMode, TaskKind,
 };
-use crate::media::is_transient_media_error;
-use crate::sanitize::sanitized_detail;
-use crate::{MediaRef, ResolvedMedia};
+use crate::{MediaRef, MediaResolver, ObjectStoreMediaResolver, ResolvedMedia};
 
 // Bound time spent holding concurrency slots at the provider's request.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
@@ -534,6 +534,18 @@ struct Driver {
     cancel: CancellationToken,
 }
 
+impl MediaPlan {
+    fn evaluate(&self, rows: &RecordBatch) -> Result<ArrayRef> {
+        let values = self.expr.evaluate(rows)?.into_array(rows.num_rows())?;
+        if self.unwrap_envelope {
+            let (_, fields) = values.as_struct().flatten();
+            let errors = is_not_null(fields[1].as_ref())?;
+            return Ok(nullif(fields[0].as_ref(), &errors)?);
+        }
+        Ok(values)
+    }
+}
+
 impl Driver {
     fn media(&self) -> Option<&MediaPlan> {
         match &self.secondary {
@@ -614,14 +626,17 @@ impl Driver {
             .secondary
             .as_ref()
             .expect("grouped inference has a second input");
-        let second = secondary
-            .expr()
-            .evaluate(rows)?
-            .into_array(rows.num_rows())?;
+        let second = match secondary {
+            SecondaryInput::Media(media) => media.evaluate(rows)?,
+            SecondaryInput::Candidate(expr) => {
+                expr.evaluate(rows)?.into_array(rows.num_rows())?
+            }
+        };
         let inputs = GroupedInputs {
             text: text.as_ref(),
             second: second.as_ref(),
             is_media: matches!(secondary, SecondaryInput::Media(_)),
+            require_media: self.media().is_some_and(|media| media.unwrap_envelope),
         };
         let jobs = inputs.jobs(self.dispatch.kind, self.dispatch.batch_size)?;
         if jobs.is_empty() {
@@ -793,9 +808,7 @@ impl Driver {
                     None
                 } else {
                     self.media()
-                        .map(|media| {
-                            media.expr.evaluate(&rows)?.into_array(rows.num_rows())
-                        })
+                        .map(|media| media.evaluate(&rows))
                         .transpose()?
                 };
                 *current = Some(PromptBatch {
@@ -920,14 +933,7 @@ impl Driver {
         row: usize,
     ) -> std::result::Result<Vec<ResolvedMedia>, LlmBackendError> {
         let result = async {
-            let list = match values.data_type() {
-                DataType::List(_) => Some(values.as_list::<i32>().value(row)),
-                DataType::LargeList(_) => Some(values.as_list::<i64>().value(row)),
-                DataType::FixedSizeList(_, _) => {
-                    Some(values.as_fixed_size_list().value(row))
-                }
-                _ => None,
-            };
+            let list = media_list_at(values, row);
             let (values, items) = match &list {
                 Some(list) => (list.as_ref(), 0..list.len()),
                 None => (values, row..row + 1),
@@ -941,33 +947,25 @@ impl Driver {
                 return exec_err!("media list exceeds max_media_items {item_limit}");
             }
             let references = items
-                .map(|item| {
-                    let media = media_ref_at(values, item)?;
-                    media.validate()?;
-                    if list.is_some()
-                        && (media.uri.contains(char::is_whitespace)
-                            || Url::parse(&media.uri).is_err())
-                    {
-                        return exec_err!("invalid media URI");
-                    }
-                    Ok(media)
-                })
+                .map(|item| MediaSource::at(values, item, list.is_some()))
                 .collect::<Result<Vec<_>>>()?;
-            let resolver = self
-                .media()
-                .and_then(|media| media.resolver.as_ref())
-                .expect("media plan has a resolver");
+            let plan = self.media();
+            let resolver = plan.and_then(|media| media.resolver.as_deref());
+            let inline_mime = plan.and_then(|media| media.inline_mime.as_deref());
             let limit = options.media_byte_limit();
             let row_limit = options.row_media_byte_limit();
             let mut remaining = row_limit;
             let mut output_remaining = row_limit;
             let mut images = Vec::with_capacity(references.len());
             for media in references {
-                if matches!(media.mime.as_deref(), Some("video/h264" | "video/hevc")) {
+                let in_memory = matches!(media, MediaSource::InMemory(_));
+                if let MediaSource::Reference(reference) = &media
+                    && matches!(reference.mime.as_deref(), Some("video/h264" | "video/hevc"))
+                {
                     return exec_err!("video samples require decoding to images before inference");
                 }
                 let mut resolved =
-                    resolver.resolve(&media, Some(limit.min(remaining))).await?;
+                    media.resolve(resolver, limit.min(remaining)).await?;
                 let size = resolved.bytes.len() as u64;
                 if size > limit {
                     return exec_err!("resolved media exceeds max_bytes {limit}");
@@ -978,7 +976,11 @@ impl Driver {
                     );
                 }
                 remaining -= size;
-                resolved.mime = resolved.mime.or(media.mime);
+                if in_memory {
+                    resolved.mime = inline_mime
+                        .or_else(|| super::image::detect_mime(&resolved.bytes))
+                        .map(str::to_owned);
+                }
                 if let Some(edge) = options.image_max_edge {
                     resolved = super::image::prepare(resolved, edge, options).await?;
                     let size = resolved.bytes.len() as u64;
@@ -994,22 +996,7 @@ impl Driver {
             Ok(images)
         }
         .await;
-        result.map_err(|error| {
-            let detail = sanitized_detail(&error.strip_backtrace())
-                .unwrap_or_else(|| "could not resolve the media reference".into());
-            let message = format!("media: {detail}");
-            if is_transient_media_error(&error) {
-                LlmBackendError::Transient {
-                    status: None,
-                    message,
-                }
-            } else {
-                LlmBackendError::Permanent {
-                    status: None,
-                    message,
-                }
-            }
-        })
+        result.map_err(|error| LlmBackendError::media_error(&error))
     }
 
     fn handle_failure(&self, error: &LlmBackendError, rows: usize) -> Result<()> {
@@ -1167,37 +1154,11 @@ impl Driver {
             else {
                 return internal_err!("LlmExec envelope output must be a struct");
             };
-            let mut code = StringBuilder::new();
-            let mut message = StringBuilder::new();
-            let mut retryable = BooleanBuilder::new();
             let mut errors = vec![None; rows.num_rows()];
             for (row, error) in row_errors {
                 errors[row] = Some(error);
             }
-            for error in errors {
-                if let Some(error) = error {
-                    let (kind, retry) = error.classification();
-                    let wire_code = serde_json::to_value(kind)
-                        .expect("AI error codes serialize as strings");
-                    code.append_value(wire_code.as_str().unwrap());
-                    message.append_value(error.to_string());
-                    retryable.append_value(retry);
-                } else {
-                    code.append_null();
-                    message.append_null();
-                    retryable.append_null();
-                }
-            }
-            output = Arc::new(StructArray::try_new(
-                fields.clone(),
-                vec![
-                    output,
-                    Arc::new(code.finish()),
-                    Arc::new(message.finish()),
-                    Arc::new(retryable.finish()),
-                ],
-                None,
-            )?);
+            output = output_envelope(fields, output, errors.into_iter())?;
         }
         let mut columns = rows.columns().to_vec();
         columns.push(output);
@@ -1205,10 +1166,45 @@ impl Driver {
     }
 }
 
+pub(super) fn output_envelope<'a>(
+    fields: &Fields,
+    values: ArrayRef,
+    errors: impl Iterator<Item = Option<&'a LlmBackendError>>,
+) -> Result<ArrayRef> {
+    let mut code = StringBuilder::new();
+    let mut message = StringBuilder::new();
+    let mut retryable = BooleanBuilder::new();
+    for error in errors {
+        if let Some(error) = error {
+            let (kind, retry) = error.classification();
+            let wire_code =
+                serde_json::to_value(kind).expect("AI error codes serialize as strings");
+            code.append_value(wire_code.as_str().unwrap());
+            message.append_value(error.to_string());
+            retryable.append_value(retry);
+        } else {
+            code.append_null();
+            message.append_null();
+            retryable.append_null();
+        }
+    }
+    Ok(Arc::new(StructArray::try_new(
+        fields.clone(),
+        vec![
+            values,
+            Arc::new(code.finish()),
+            Arc::new(message.finish()),
+            Arc::new(retryable.finish()),
+        ],
+        None,
+    )?))
+}
+
 struct GroupedInputs<'a> {
     text: &'a dyn Array,
     second: &'a dyn Array,
     is_media: bool,
+    require_media: bool,
 }
 
 struct BatchJob {
@@ -1236,7 +1232,10 @@ impl GroupedInputs<'_> {
             groups
         } else {
             let rows = (0..self.text.len())
-                .filter(|&row| has_value(self.text, row) || has_value(self.second, row))
+                .filter(|&row| {
+                    has_value(self.second, row)
+                        || !self.require_media && has_value(self.text, row)
+                })
                 .collect();
             vec![(None, rows)]
         };
@@ -1251,7 +1250,7 @@ impl GroupedInputs<'_> {
     }
 }
 
-fn has_value(values: &dyn Array, row: usize) -> bool {
+pub(super) fn has_value(values: &dyn Array, row: usize) -> bool {
     !values.data_type().is_null() && values.is_valid(row)
 }
 
@@ -1268,10 +1267,94 @@ fn text_at(values: &dyn Array, row: usize) -> Result<Option<&str>> {
     Ok(Some(value))
 }
 
-fn media_ref_at(values: &dyn Array, row: usize) -> Result<MediaRef> {
-    if values.is_null(row) {
-        return exec_err!("expected a non-NULL media reference");
+pub(super) fn configured_media_resolver(
+    config: &SessionConfig,
+) -> Option<Arc<dyn MediaResolver>> {
+    config
+        .get_extension::<ObjectStoreMediaResolver>()
+        .map(|resolver| resolver as Arc<dyn MediaResolver>)
+        .or_else(|| {
+            config
+                .get_extension::<Arc<dyn MediaResolver>>()
+                .map(|resolver| Arc::clone(resolver.as_ref()))
+        })
+}
+
+pub(super) fn media_list_at(values: &dyn Array, row: usize) -> Option<ArrayRef> {
+    match values.data_type() {
+        DataType::List(_) => Some(values.as_list::<i32>().value(row)),
+        DataType::LargeList(_) => Some(values.as_list::<i64>().value(row)),
+        DataType::FixedSizeList(_, _) => Some(values.as_fixed_size_list().value(row)),
+        _ => None,
     }
+}
+
+pub(super) enum MediaSource<'a> {
+    InMemory(&'a [u8]),
+    Reference(MediaRef),
+}
+
+impl<'a> MediaSource<'a> {
+    pub(super) fn at(
+        values: &'a dyn Array,
+        row: usize,
+        validate_uri: bool,
+    ) -> Result<Self> {
+        if !has_value(values, row) {
+            return exec_err!("expected a non-NULL media reference");
+        }
+        let binary = match values.data_type() {
+            DataType::Binary => values.as_binary::<i32>().value(row),
+            DataType::LargeBinary => values.as_binary::<i64>().value(row),
+            DataType::BinaryView => values.as_binary_view().value(row),
+            _ => {
+                let media = media_ref_at(values, row)?;
+                media.validate()?;
+                if validate_uri
+                    && (media.uri.contains(char::is_whitespace)
+                        || Url::parse(&media.uri).is_err())
+                {
+                    return exec_err!("invalid media URI");
+                }
+                return Ok(Self::Reference(media));
+            }
+        };
+        Ok(Self::InMemory(binary))
+    }
+
+    pub(super) async fn resolve(
+        self,
+        resolver: Option<&dyn MediaResolver>,
+        max_bytes: u64,
+    ) -> Result<ResolvedMedia> {
+        match self {
+            Self::InMemory(bytes) => {
+                if bytes.len() as u64 > max_bytes {
+                    return exec_err!(
+                        "in-memory media exceeds the remaining byte limit {max_bytes}"
+                    );
+                }
+                Ok(ResolvedMedia {
+                    bytes: Bytes::copy_from_slice(bytes),
+                    mime: None,
+                    etag: None,
+                })
+            }
+            Self::Reference(media) => {
+                let resolver = resolver.ok_or_else(|| {
+                    exec_datafusion_err!(
+                        "media URI requires a media resolver extension in SessionConfig"
+                    )
+                })?;
+                let mut resolved = resolver.resolve(&media, Some(max_bytes)).await?;
+                resolved.mime = resolved.mime.or(media.mime);
+                Ok(resolved)
+            }
+        }
+    }
+}
+
+fn media_ref_at(values: &dyn Array, row: usize) -> Result<MediaRef> {
     if let Some(value) = values.as_struct_opt() {
         let uri = value.column(0).as_string::<i32>();
         let offset = value.column(1).as_primitive::<UInt64Type>();

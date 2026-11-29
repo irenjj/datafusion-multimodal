@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use super::options::{CandidateType, ParsedOptions};
+use super::transform;
 use super::{LlmOptions, LlmProviderRegistry, OnError, TaskKind};
-use crate::MediaRefType;
+use crate::{AiErrorType, MediaRefType};
 use arrow::datatypes::{DataType, Field, FieldRef};
 use datafusion_common::config::ConfigOptions;
 use datafusion_common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -74,10 +75,19 @@ impl ScalarUDFImpl for LlmMarkerUdf {
     }
 
     fn coerce_types(&self, arg_types: &[DataType]) -> Result<Vec<DataType>> {
+        if self.kind == TaskKind::Vision
+            && let [prompt, media, _] = arg_types
+        {
+            return Ok(vec![
+                vision_prompt_type(prompt),
+                vision_media_type(media),
+                DataType::Utf8,
+            ]);
+        }
         let [prompt, second, _, _] = arg_types else {
             if self.kind == TaskKind::Vision {
                 return plan_err!(
-                    "vlm() requires prompt, media, model, and options_json"
+                    "vlm() requires prompt, media, model, and optional options_json"
                 );
             }
             return plan_err!(
@@ -85,17 +95,9 @@ impl ScalarUDFImpl for LlmMarkerUdf {
                 self.name()
             );
         };
-        let prompt = if prompt.is_string() {
-            prompt.clone()
-        } else {
-            DataType::Utf8
-        };
+        let prompt = vision_prompt_type(prompt);
         // Candidate and media validation need the original type and field metadata.
-        let second = if second.is_null() {
-            DataType::Utf8
-        } else {
-            second.clone()
-        };
+        let second = vision_media_type(second);
         Ok(vec![prompt, second, DataType::Utf8, DataType::Utf8])
     }
 
@@ -116,7 +118,7 @@ impl ScalarUDFImpl for LlmMarkerUdf {
             validate_media_field(media, self.kind)?;
         }
         let [(model_index, model_name), (options_index, options_name)] =
-            config_args(args.arg_fields.len());
+            config_args(self.kind, args.arg_fields.len());
         if let Some(Some(value)) = args.scalar_arguments.get(model_index) {
             required_string(value, self.kind, model_name)?;
         }
@@ -154,8 +156,28 @@ impl ScalarUDFImpl for LlmMarkerUdf {
     }
 }
 
-fn config_args(arity: usize) -> [(usize, &'static str); 2] {
-    let model = if arity == 4 { 2 } else { 1 };
+fn vision_prompt_type(prompt: &DataType) -> DataType {
+    if prompt.is_string() {
+        prompt.clone()
+    } else {
+        DataType::Utf8
+    }
+}
+
+fn vision_media_type(media: &DataType) -> DataType {
+    if media.is_null() {
+        DataType::Utf8
+    } else {
+        media.clone()
+    }
+}
+
+fn config_args(kind: TaskKind, arity: usize) -> [(usize, &'static str); 2] {
+    let model = if arity == 4 || kind == TaskKind::Vision {
+        2
+    } else {
+        1
+    };
     [(model, "model"), (model + 1, "options_json")]
 }
 
@@ -177,7 +199,7 @@ fn constant_string_error<T>(kind: TaskKind, name: &str) -> Result<T> {
     )
 }
 
-fn media_item(field: &Field) -> &Field {
+pub(super) fn media_item(field: &Field) -> &Field {
     match field.data_type() {
         DataType::List(item)
         | DataType::LargeList(item)
@@ -186,18 +208,37 @@ fn media_item(field: &Field) -> &Field {
     }
 }
 
-fn is_media_ref(field: &Field) -> bool {
+pub(super) fn is_media_ref(field: &Field) -> bool {
     matches!(field.data_type(), DataType::Struct(_))
         && field.try_extension_type::<MediaRefType>().is_ok()
 }
 
+pub(super) fn is_binary(kind: &DataType) -> bool {
+    matches!(
+        kind,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    )
+}
+
+pub(super) fn is_binary_media_envelope(field: &Field) -> bool {
+    matches!(field.data_type(), DataType::Struct(fields)
+        if fields.first().is_some_and(|value| is_binary(value.data_type())))
+        && field.try_extension_type::<AiErrorType>().is_ok()
+}
+
 pub(super) fn validate_media_field(field: &Field, kind: TaskKind) -> Result<()> {
     let item = media_item(field);
-    if item.data_type().is_string() || is_media_ref(item) {
+    let accepts_inline = matches!(kind, TaskKind::Vision | TaskKind::Embed);
+    if item.data_type().is_string()
+        || is_media_ref(item)
+        || accepts_inline
+            && (is_binary(item.data_type()) || is_binary_media_envelope(field))
+    {
         return Ok(());
     }
+    let binary = if accepts_inline { ", or Binary" } else { "" };
     plan_err!(
-        "{}() media must be a string URI or a df.media_ref v1 field, or a List, LargeList, or FixedSizeList of either, got {}",
+        "{}() media must be a string URI or a df.media_ref v1 field{binary}, or a List, LargeList, or FixedSizeList of those types, got {}",
         kind.function(),
         field.data_type()
     )
@@ -226,9 +267,20 @@ impl ExprPlanner for MarkerExprPlanner {
         mut expr: RawScalarExpr,
         schema: &DFSchema,
     ) -> Result<PlannerResult<RawScalarExpr>> {
-        let options_index = config_args(expr.args.len())[1].0;
-        if let Some(marker) = expr.func.inner().downcast_ref::<LlmMarkerUdf>()
-            && let Some(options) = expr.args.get_mut(options_index)
+        let kind = expr
+            .func
+            .inner()
+            .downcast_ref::<LlmMarkerUdf>()
+            .map(|marker| marker.kind);
+        let options_index = kind
+            .map(|kind| config_args(kind, expr.args.len())[1].0)
+            .or_else(|| {
+                expr.func
+                    .inner()
+                    .downcast_ref::<transform::TransformMarker>()?
+                    .options_index(expr.args.len())
+            });
+        if let Some(options) = options_index.and_then(|index| expr.args.get_mut(index))
             && !matches!(options, Expr::Literal(..))
             && !options.any_column_refs()
             && !options.contains_outer()
@@ -246,9 +298,9 @@ impl ExprPlanner for MarkerExprPlanner {
             if let Ok(folded @ Expr::Literal(..)) = simplifier
                 .coerce(options.clone(), schema)
                 .and_then(|expr| simplifier.simplify(expr))
-                && (marker.kind != TaskKind::Chat
-                    || literal_string(&folded, marker.kind, "options_json")
-                        .and_then(|json| LlmOptions::parse(json, marker.kind))
+                && (kind != Some(TaskKind::Chat)
+                    || literal_string(&folded, TaskKind::Chat, "options_json")
+                        .and_then(|json| LlmOptions::parse(json, TaskKind::Chat))
                         .is_ok_and(
                             |ParsedOptions {
                                  options, schema, ..
@@ -509,12 +561,16 @@ fn validate_usage(plan: &LogicalPlan) -> Result<bool> {
     plan.apply_expressions(|root| {
         root.apply(|expr| {
             if expr.short_circuits() {
-                let mut kind = None;
+                let mut function = None;
                 if expr.exists(|child| {
-                    kind = marker(child).map(|(_, kind)| kind);
-                    Ok(kind.is_some())
+                    function = match child {
+                        Expr::ScalarFunction(call) if marker(child).is_some()
+                            || transform::marker(call).is_some() => Some(call.func.name().to_owned()),
+                        _ => None,
+                    };
+                    Ok(function.is_some())
                 })? {
-                    return plan_err!("{}() is not supported inside CASE, AND/OR, or COALESCE short-circuit expressions", kind.unwrap().function());
+                    return plan_err!("{}() is not supported inside CASE, AND/OR, or COALESCE short-circuit expressions", function.unwrap());
                 }
                 return Ok(TreeNodeRecursion::Jump);
             }
@@ -522,12 +578,26 @@ fn validate_usage(plan: &LogicalPlan) -> Result<bool> {
                 if !projection {
                     return plan_err!("{}() can only be used in a projection", kind.function());
                 }
-                for (index, name) in config_args(call.args.len()) {
+                for (index, name) in config_args(kind, call.args.len()) {
                     if call.args.get(index).is_some_and(|arg| {
                         arg.any_column_refs() || arg.contains_outer() || arg.is_volatile()
                     }) {
                         return constant_string_error(kind, name);
                     }
+                }
+                found = true;
+            } else if let Expr::ScalarFunction(call) = expr
+                && let Some(marker) = transform::marker(call)
+            {
+                if !projection {
+                    return plan_err!("{}() can only be used in a projection", call.func.name());
+                }
+                if let Some(index) = marker.options_index(call.args.len())
+                    && (call.args[index].any_column_refs()
+                        || call.args[index].contains_outer()
+                        || call.args[index].is_volatile())
+                {
+                    return marker.options_error();
                 }
                 found = true;
             }
@@ -601,6 +671,17 @@ impl OptimizerRule for LlmProjectRule {
         for expr in projection.expr {
             let name = names.save(&expr);
             let rewritten = expr.transform_up(|expr| {
+                if let Expr::ScalarFunction(call) = &expr
+                    && transform::marker(call).is_some()
+                {
+                    let output = transform::extract(
+                        call,
+                        &mut input,
+                        &projection.schema,
+                        &self.next_column,
+                    )?;
+                    return Ok(Transformed::yes(output));
+                }
                 let Some((_, kind)) = marker(&expr) else {
                     return Ok(Transformed::no(expr));
                 };
@@ -615,6 +696,19 @@ impl OptimizerRule for LlmProjectRule {
                             unreachable!("arity was checked")
                         };
                         (prompt, Some(media), model, options)
+                    }
+                    (TaskKind::Vision, 3) => {
+                        let Ok([prompt, media, model]): Result<[_; 3], _> =
+                            args.try_into()
+                        else {
+                            unreachable!("arity was checked")
+                        };
+                        (
+                            prompt,
+                            Some(media),
+                            model,
+                            Expr::Literal(ScalarValue::from("{}"), None),
+                        )
                     }
                     (TaskKind::Chat | TaskKind::Embed, 3) => {
                         let Ok([prompt, model, options]): Result<[_; 3], _> =

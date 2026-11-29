@@ -8,7 +8,7 @@ SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one
 
 This workspace extends Apache DataFusion with multimodal inference, lake table access, and distributed execution.
 
-- [`datafusion-ai`](crates/ai) defines Arrow contracts for media references, inference results, and row errors. Its `runtime` feature adds chat, vision, embedding, and reranking operators. `http` adds an OpenAI-compatible backend. `session` integrates the operators into DataFusion SQL and DataFrame planning.
+- [`datafusion-ai`](crates/ai) defines Arrow contracts for media references, inference results, and row errors. Its `runtime` feature adds chat, vision, embedding, reranking, MP4 clipping, and image transforms. `http` adds an OpenAI-compatible backend. `session` integrates the operators into DataFusion SQL and DataFrame planning.
 - [`datafusion-lake`](crates/lake) provides snapshot-pinned Lance and Paimon scans, vector and hybrid search, and Lance column backfill. It binds external storage through DataFusion object stores and carries media as references until a caller needs the bytes.
 - [`datafusion-dist`](crates/dist) turns eligible DataFusion plans into map-only splits. The `dist-worker` binary publishes durable Parquet outputs and supports replay of failed rows. A Python driver can schedule splits on Ray.
 
