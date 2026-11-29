@@ -55,6 +55,7 @@ object_store = { version = "0.14.2", default-features = false }
 paimon = { git = "https://github.com/irenjj/paimon-rust.git", rev = "20bd362803c32b7a0ee067de6f01b47a2491138f", default-features = false, features = [
     "storage-memory",
     "storage-fs",
+    "storage-s3",
     "internal-api",
 ] }
 parking_lot = "0.13"

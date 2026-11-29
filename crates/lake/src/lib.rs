@@ -13,6 +13,7 @@ mod filter;
 pub mod index_build;
 mod lance_table;
 mod media;
+pub mod paimon_storage;
 mod paimon_table;
 mod scan;
 #[doc(hidden)]

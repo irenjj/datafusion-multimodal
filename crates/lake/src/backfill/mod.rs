@@ -26,7 +26,9 @@ use crate::LakeObjectStores;
 
 pub use paimon::{
     PaimonBackfillPlan, PaimonBackfillReceipt, PaimonBackfillUnit,
-    finalize_paimon_backfill, prepare_paimon_backfill, write_paimon_backfill_unit,
+    finalize_paimon_backfill, finalize_paimon_backfill_with_storage,
+    prepare_paimon_backfill, prepare_paimon_backfill_with_storage,
+    write_paimon_backfill_unit, write_paimon_backfill_unit_with_storage,
 };
 pub use plan::{BackfillPlan, BackfillReceipt, BackfillWorkUnit};
 pub use stage::bridge_backfill_stage;
