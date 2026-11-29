@@ -2,6 +2,16 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use datafusion::arrow::array::{Array, AsArray, FixedSizeListArray, Float32Array};
+use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::datatypes::{Float32Type, Int32Type};
+use datafusion_lake::backfill::BackfillPlan;
+use datafusion_lake::{
+    LakeSearchCatalog, LakeTableOptions, LanceReadOnlyTable, RequiredIndexSpec,
+    vector_search_function,
+};
+
+use super::bindings::index_command;
 use super::*;
 use crate::serve::Daemon;
 
@@ -42,6 +52,27 @@ fn fragments(job: &Value) -> Vec<u64> {
         .unwrap()
         .iter()
         .map(|unit| unit["fragment_id"].as_u64().unwrap())
+        .collect()
+}
+
+fn write_parallel_units(job_path: &Path, job: &Value) -> Result<Vec<Value>> {
+    let children = fragments(job)
+        .into_iter()
+        .map(|fragment| {
+            Ok(write_unit(job_path, fragment, 0)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(children.len(), 2);
+    let outputs = children
+        .into_iter()
+        .map(std::process::Child::wait_with_output)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    outputs
+        .into_iter()
+        .map(|output| Ok(serde_json::from_slice(&successful(output))?))
         .collect()
 }
 
@@ -117,24 +148,7 @@ async fn compare_backfills(keyed: bool) -> Result<()> {
 
     let job_path = dir.path().join("backfill.json");
     let job = prepare_backfill_job(&parallel, &par_stage, &job_path)?;
-    let children = fragments(&job)
-        .into_iter()
-        .map(|fragment| {
-            Ok(write_unit(&job_path, fragment, 0)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()?)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    assert_eq!(children.len(), 2);
-    let receipts = children
-        .into_iter()
-        .map(|child| {
-            Ok(serde_json::from_slice(&successful(
-                child.wait_with_output()?,
-            ))?)
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let receipts = write_parallel_units(&job_path, &job)?;
     assert_eq!(
         lance::Dataset::open(parallel.to_str().unwrap())
             .await?
@@ -168,6 +182,195 @@ async fn parallel_position_backfill_matches_sequential_with_deletions() -> Resul
 #[tokio::test]
 async fn parallel_key_backfill_matches_sequential_after_reordering() -> Result<()> {
     compare_backfills(true).await
+}
+
+const NULL_VECTOR_ID: i32 = 7;
+
+fn vector(id: i32, width: i32) -> Vec<f32> {
+    (0..width).map(|offset| (id + offset) as f32).collect()
+}
+
+async fn nullable_vector_fixture(path: &Path, width: i32) -> Result<u64> {
+    let item = Arc::new(Field::new("item", DataType::Float32, true));
+    let values =
+        Float32Array::from_iter_values(IDS.into_iter().flat_map(|id| vector(id, width)));
+    let validity = NullBuffer::from(IDS.map(|id| id != NULL_VECTOR_ID).to_vec());
+    let vectors =
+        FixedSizeListArray::try_new(item, width, Arc::new(values), Some(validity))?;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("source_vector", vectors.data_type().clone(), true),
+        ])),
+        vec![Arc::new(Int32Array::from(IDS.to_vec())), Arc::new(vectors)],
+    )?;
+    InsertBuilder::new(path.to_str().unwrap())
+        .with_params(&WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        })
+        .execute(vec![batch])
+        .await?;
+    add_fixture_deletions(path).await
+}
+
+async fn assert_nullable_vector_backfill(width: i32, keyed: bool) -> Result<()> {
+    let dir = tempdir()?;
+    let dataset = dir.path().join("source.lance");
+    let uri = dataset.to_str().unwrap();
+    let baseline = nullable_vector_fixture(&dataset, width).await?;
+    let mut originals = Vec::new();
+    list_files(&dataset.join("data"), &mut originals)?;
+    list_files(&dataset.join("_deletions"), &mut originals)?;
+    assert_eq!(originals.len(), 4);
+    let before = originals
+        .iter()
+        .map(|p| state(p))
+        .collect::<Result<Vec<_>>>()?;
+
+    let stage = dir.path().join("stage");
+    let projection = format!(
+        "arrow_cast(source_vector, 'FixedSizeList({width} x non-null Float32)') AS embedding"
+    );
+    if keyed {
+        publish_lance_winners(
+            &dataset,
+            &stage,
+            &format!("SELECT id AS row_key, {projection} FROM source"),
+            Some("row_key"),
+            |rows| {
+                let reverse =
+                    UInt64Array::from_iter_values((0..rows.num_rows() as u64).rev());
+                Ok(take_record_batch(&rows, &reverse)?)
+            },
+        )
+        .await?;
+    } else {
+        run_local(
+            &dataset,
+            &stage,
+            &format!("SELECT {projection} FROM source"),
+            &[],
+        )?;
+    }
+    let job_path = dir.path().join("backfill.json");
+    let job = prepare_backfill_job(&dataset, &stage, &job_path)?;
+    let order = if keyed {
+        json!({"key": {"source": "id", "output": "row_key"}})
+    } else {
+        json!("position")
+    };
+    assert_eq!(job["order"], order);
+    // The planned schema comes from the committed Parquet winners. Lance's
+    // read schema represents fixed-size list children as nullable.
+    let plan: BackfillPlan = serde_json::from_value(job["plan"].clone())?;
+    let field = plan.new_columns().field_with_name("embedding")?;
+    assert!(field.is_nullable());
+    assert_eq!(
+        field.data_type(),
+        &DataType::new_fixed_size_list(DataType::Float32, width, false)
+    );
+    let receipts = write_parallel_units(&job_path, &job)?;
+    assert_eq!(lance::Dataset::open(uri).await?.version_id(), baseline);
+    let published: Value =
+        serde_json::from_slice(&successful(finalize(&job_path, &receipts)?))?;
+    assert_eq!(published, json!({"dataset_version": baseline + 1}));
+
+    let updated = lance::Dataset::open(uri).await?;
+    assert_eq!(updated.version_id(), baseline + 1);
+    assert_eq!(updated.count_deleted_rows().await?, 2);
+    let rows = updated
+        .scan()
+        .project(&["id", "embedding"])?
+        .try_into_batch()
+        .await?;
+    let ids = rows["id"].as_primitive::<Int32Type>();
+    let mut visible = ids.values().to_vec();
+    visible.sort_unstable();
+    assert_eq!(visible, VISIBLE_IDS);
+    let schema = rows.schema();
+    let field = schema.field_with_name("embedding")?;
+    assert!(field.is_nullable());
+    let vectors = rows["embedding"].as_fixed_size_list();
+    assert_eq!(vectors.value_length(), width);
+    assert_eq!(vectors.null_count(), 1);
+    for (row, id) in ids.values().iter().copied().enumerate() {
+        assert_eq!(vectors.is_null(row), id == NULL_VECTOR_ID, "id {id}");
+        if id != NULL_VECTOR_ID {
+            let value = vectors.value(row);
+            let value = value.as_primitive::<Float32Type>();
+            assert_eq!(value.null_count(), 0, "id {id}");
+            assert_eq!(value.values().as_ref(), vector(id, width), "id {id}");
+        }
+    }
+
+    let index: Value = serde_json::from_slice(&successful(
+        index_command(&dataset, "embedding", "vector").output()?,
+    ))?;
+    assert_eq!(
+        index,
+        json!({"dataset_version": baseline + 2, "index_name": "embedding_ivf_flat"})
+    );
+    let table = LanceReadOnlyTable::open(
+        uri,
+        None,
+        &LakeTableOptions {
+            required_indices: vec![RequiredIndexSpec::Vector {
+                column: "embedding".into(),
+                dimension: u32::try_from(width)?,
+            }],
+        },
+    )
+    .await?;
+    assert_eq!(table.dataset_version(), baseline + 2);
+    let catalog = Arc::new(LakeSearchCatalog::default());
+    catalog.register("items", table.into())?;
+    let ctx = SessionContext::new();
+    ctx.register_udtf("vector_search", vector_search_function(catalog));
+    let query = serde_json::to_string(&vector(9, width))?;
+    let hits = ctx
+        .sql(&format!(
+            "SELECT id FROM vector_search('items','embedding','{query}',3)"
+        ))
+        .await?
+        .collect()
+        .await?;
+    let hits: Vec<_> = hits
+        .iter()
+        .flat_map(|batch| {
+            batch["id"]
+                .as_primitive::<Int32Type>()
+                .values()
+                .iter()
+                .copied()
+        })
+        .collect();
+    assert_eq!(hits, [9, 42]);
+    for (path, expected) in originals.iter().zip(before) {
+        assert_eq!(state(path)?, expected, "{}", path.display());
+    }
+    println!(
+        "DV vector backfill: width={width} order={order} fragments=2 versions={baseline}->{}/{} visible={visible:?} null={NULL_VECTOR_ID} hits={hits:?} original_files={}",
+        baseline + 1,
+        baseline + 2,
+        originals.len(),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn nullable_vector_backfill_position() -> Result<()> {
+    assert_nullable_vector_backfill(8, false).await
+}
+
+#[tokio::test]
+async fn nullable_vector_backfill_key() -> Result<()> {
+    assert_nullable_vector_backfill(8, true).await
+}
+
+#[tokio::test]
+async fn nullable_vector_backfill_1024_dimensions() -> Result<()> {
+    assert_nullable_vector_backfill(1024, true).await
 }
 
 #[tokio::test]

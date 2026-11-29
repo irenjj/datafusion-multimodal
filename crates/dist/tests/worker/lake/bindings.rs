@@ -140,7 +140,7 @@ fn lake_planning_rejects_binding_aliases_across_table_types() -> Result<()> {
     Ok(())
 }
 
-fn index_command(dataset: &Path, column: &str, kind: &str) -> Command {
+pub(super) fn index_command(dataset: &Path, column: &str, kind: &str) -> Command {
     let mut command = worker();
     command
         .args(["build-lance-index", "--dataset"])

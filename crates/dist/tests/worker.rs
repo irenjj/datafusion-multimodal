@@ -36,7 +36,10 @@ mod gc;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn worker() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_dist-worker"))
+    // Allow the integration harness to smoke-test a packaged worker binary.
+    let binary = std::env::var_os("DIST_WORKER_TEST_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_dist-worker").into());
+    Command::new(binary)
 }
 
 fn successful(output: Output) -> Vec<u8> {

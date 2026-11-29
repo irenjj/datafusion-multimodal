@@ -154,6 +154,10 @@ async fn fixture(path: &Path, external: &Path) -> Result<()> {
 
 async fn fixture_with_deletions(path: &Path, external: &Path) -> Result<u64> {
     fixture(path, external).await?;
+    add_fixture_deletions(path).await
+}
+
+async fn add_fixture_deletions(path: &Path) -> Result<u64> {
     let table = Table::open(path.to_str().unwrap()).await?;
     let mut updated_fragments = Vec::new();
     for (fragment, offset) in table.get_fragments().into_iter().zip([2, 0]) {
