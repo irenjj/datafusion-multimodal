@@ -31,6 +31,7 @@ use super::plan::{
     BackfillPlan, BackfillReceipt, BackfillWorkUnit, FragmentLayout, PLAN_VERSION,
     PlanPayload, add_rows, dataset_url, validate_columns,
 };
+use super::stage::normalize_composite_nulls;
 
 const METADATA_CONCURRENCY: usize = 16;
 
@@ -104,6 +105,7 @@ pub(super) async fn write_unit(
                     unit.row_count
                 );
             }
+            let batch = normalize_composite_nulls(batch)?;
             writer.write(&[batch]).await.map_err(lance_scan_error)?;
         }
         if rows != unit.row_count {

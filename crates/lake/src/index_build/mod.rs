@@ -31,7 +31,6 @@ use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{BasicTrainer, VALUE_COLUMN_NAME};
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::BatchStream;
-use lance_linalg::distance::DistanceType;
 use lance_table_runtime::commit::{
     CommitHooks, CommitTransactionOptions, commit_transaction,
 };
@@ -44,6 +43,14 @@ use crate::backfill::BackfillRuntime;
 use crate::lance_table::{lance_scan_error, manifest_identity};
 use crate::media::external;
 use crate::stores::dataset_url;
+
+/// Distance metric for [`LanceVectorIndexOptions`].
+///
+/// # Public Only for Internal Use:
+/// This is not a public API and is for internal use only; see [API policy] for details.
+/// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
+#[doc(hidden)]
+pub use lance_linalg::distance::DistanceType;
 
 const FORMAT: ConcreteFileVersion = ConcreteFileVersion::V2_2;
 const RESERVATION: &str = ".lake-index-build";

@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::iter::Peekable;
 use std::ops::Range;
+use std::slice;
 use std::sync::Arc;
 
-use arrow::array::{
-    ArrayRef, FixedSizeListArray, RecordBatch, StructArray, new_null_array,
-};
-use arrow::datatypes::{DataType, Field, SchemaRef};
+use arrow::array::{ArrayData, BooleanArray, RecordBatch, Scalar, make_array};
+use arrow::buffer::{NullBuffer, OffsetBuffer};
+use arrow::compute::kernels::zip::zip;
+use arrow::datatypes::{ArrowNativeType, DataType, Field, FieldRef, SchemaRef};
 use datafusion_common::{Result, ScalarValue, exec_err, plan_datafusion_err, plan_err};
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
@@ -176,7 +177,11 @@ impl PhysicalBatches {
                     .schema
                     .fields()
                     .iter()
-                    .map(|field| deleted_values(field, count as usize))
+                    .map(|field| {
+                        let data = deleted_values(field, count as usize, true)?;
+                        data.validate_full()?;
+                        Ok(make_array(data))
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 return Ok(Some(RecordBatch::try_new(
                     Arc::clone(&self.schema),
@@ -222,36 +227,128 @@ impl PhysicalBatches {
     }
 }
 
-fn deleted_values(field: &Field, count: usize) -> Result<ArrayRef> {
+fn deleted_values(field: &Field, count: usize, allow_nulls: bool) -> Result<ArrayData> {
     let data_type = field.data_type();
-    if field.is_nullable() {
-        return Ok(new_null_array(data_type, count));
-    }
-    match data_type {
-        DataType::Struct(fields) => {
-            let children = fields
+    let is_null = allow_nulls && field.is_nullable();
+    // Lance can process a composite's child buffers without its parent validity.
+    let allow_child_nulls = allow_nulls && !is_null;
+    let builder = ArrayData::builder(data_type.clone()).len(count);
+    let builder = match data_type {
+        DataType::Struct(fields) => builder.child_data(
+            fields
                 .iter()
-                .map(|field| deleted_values(field, count))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(Arc::new(StructArray::try_new(
-                fields.clone(),
-                children,
-                None,
-            )?))
-        }
+                .map(|field| deleted_values(field, count, allow_child_nulls))
+                .collect::<Result<Vec<_>>>()?,
+        ),
         DataType::FixedSizeList(item, size) => {
             let children = count.checked_mul(*size as usize).ok_or_else(|| {
                 plan_datafusion_err!(
                     "Backfill vector padding exceeds Arrow array capacity"
                 )
             })?;
-            Ok(Arc::new(FixedSizeListArray::try_new(
-                Arc::clone(item),
-                *size,
-                deleted_values(item, children)?,
-                None,
-            )?))
+            builder.add_child_data(deleted_values(item, children, allow_child_nulls)?)
         }
-        _ => ScalarValue::new_default(data_type)?.to_array_of_size(count),
+        DataType::List(item) | DataType::Map(item, _) => builder
+            .add_buffer(
+                OffsetBuffer::<i32>::new_zeroed(count)
+                    .into_inner()
+                    .into_inner(),
+            )
+            .add_child_data(ArrayData::new_empty(item.data_type())),
+        DataType::LargeList(item) => builder
+            .add_buffer(
+                OffsetBuffer::<i64>::new_zeroed(count)
+                    .into_inner()
+                    .into_inner(),
+            )
+            .add_child_data(ArrayData::new_empty(item.data_type())),
+        _ if is_null => return Ok(ArrayData::new_null(data_type, count)),
+        _ => {
+            return Ok(ScalarValue::new_default(data_type)?
+                .to_array_of_size(count)?
+                .to_data());
+        }
+    };
+    Ok(builder
+        .nulls(is_null.then(|| NullBuffer::new_null(count)))
+        .build()?)
+}
+
+pub(super) fn normalize_composite_nulls(batch: RecordBatch) -> Result<RecordBatch> {
+    let (schema, mut columns, _) = batch.into_parts();
+    for (field, column) in schema.fields().iter().zip(&mut columns) {
+        if field.data_type().is_nested()
+            && let Some(data) = normalize_null_slots(&column.to_data(), field)?
+        {
+            data.validate_full()?;
+            *column = make_array(data);
+        }
     }
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+fn normalize_null_slots(data: &ArrayData, field: &Field) -> Result<Option<ArrayData>> {
+    let fields: &[FieldRef] = match data.data_type() {
+        DataType::Struct(fields) => fields,
+        DataType::FixedSizeList(item, _)
+        | DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::Map(item, _) => slice::from_ref(item),
+        _ => return Ok(None),
+    };
+
+    // Replace hidden values before descending, so defaults fill the entire masked subtree.
+    let replacement = if let Some(nulls) = data.nulls().filter(|n| n.null_count() > 0)
+        && has_hidden_children(data, nulls)
+    {
+        let mask = BooleanArray::new(nulls.inner().clone(), None);
+        let values = make_array(data.clone());
+        let default = Scalar::new(make_array(deleted_values(field, 1, true)?));
+        Some(zip(&mask, &values, &default)?.to_data())
+    } else {
+        None
+    };
+    let source = replacement.as_ref().unwrap_or(data);
+    let mut children = None;
+    for (index, (child, field)) in source.child_data().iter().zip(fields).enumerate() {
+        if let Some(child) = normalize_null_slots(child, field)? {
+            children.get_or_insert_with(|| source.child_data().to_vec())[index] = child;
+        }
+    }
+    if replacement.is_none() && children.is_none() {
+        return Ok(None);
+    }
+    let children = children.unwrap_or_else(|| source.child_data().to_vec());
+    Ok(Some(
+        source
+            .clone()
+            .into_builder()
+            .nulls(data.nulls().cloned())
+            .child_data(children)
+            .build()?,
+    ))
+}
+
+fn has_hidden_children(data: &ArrayData, nulls: &NullBuffer) -> bool {
+    match data.data_type() {
+        DataType::Struct(_) | DataType::FixedSizeList(_, _) => {
+            data.child_data().iter().any(has_nulls)
+        }
+        DataType::List(_) | DataType::Map(_, _) => {
+            has_null_ranges(data.buffer::<i32>(0), nulls)
+        }
+        DataType::LargeList(_) => has_null_ranges(data.buffer::<i64>(0), nulls),
+        _ => false,
+    }
+}
+
+fn has_nulls(data: &ArrayData) -> bool {
+    data.null_count() > 0 || data.child_data().iter().any(has_nulls)
+}
+
+fn has_null_ranges<T: ArrowNativeType>(offsets: &[T], nulls: &NullBuffer) -> bool {
+    nulls
+        .iter()
+        .zip(offsets.windows(2))
+        .any(|(valid, range)| !valid && range[0] != range[1])
 }
