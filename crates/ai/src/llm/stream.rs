@@ -4,6 +4,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -11,18 +12,22 @@ use std::time::Duration;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanBuilder, FixedSizeListArray, FixedSizeListBuilder,
-    Float32Array, Float32Builder, LargeStringArray, StringArray, StringBuilder,
-    StringViewArray, StructArray, UInt64Array, new_null_array,
+    Float32Array, Float32Builder, StringArray, StringBuilder, StructArray, UInt64Array,
+    new_null_array,
 };
 use arrow::compute::{interleave, is_not_null, nullif, take};
 use arrow::datatypes::{DataType, Fields, SchemaRef, UInt64Type};
 use arrow::record_batch::RecordBatch;
 use bytes::Bytes;
-use futures::stream::{FuturesUnordered, Stream, StreamExt, TryStreamExt, iter, once};
+use futures::stream::{
+    FuturesUnordered, Stream, StreamExt, TryStreamExt, once, try_unfold,
+};
 use tokio::sync::{Semaphore, mpsc};
 use url::Url;
 
-use datafusion_common::{Result, exec_datafusion_err, exec_err, internal_err, plan_err};
+use datafusion_common::{
+    DataFusionError, Result, exec_datafusion_err, exec_err, internal_err, plan_err,
+};
 use datafusion_execution::SendableRecordBatchStream;
 use datafusion_execution::config::SessionConfig;
 use datafusion_physical_expr::PhysicalExpr;
@@ -444,12 +449,12 @@ impl LlmMetrics {
     }
 }
 
-struct TrackCancellation<'a> {
-    counter: &'a Count,
+struct TrackCancellation {
+    counter: Count,
     pending: bool,
 }
 
-impl Drop for TrackCancellation<'_> {
+impl Drop for TrackCancellation {
     fn drop(&mut self) {
         if self.pending {
             self.counter.add(1);
@@ -556,7 +561,7 @@ impl Driver {
 
     async fn run(
         &self,
-        mut input: SendableRecordBatchStream,
+        input: SendableRecordBatchStream,
         tx: &mpsc::Sender<Result<RecordBatch>>,
     ) -> Result<()> {
         if self.dispatch.kind == TaskKind::Rerank
@@ -564,22 +569,28 @@ impl Driver {
         {
             return self.run_grouped(input, tx).await;
         }
+        // Keep a partially prepared slice alive when an in-flight request
+        // finishes while its media is being read.
+        let slices = try_unfold((input, None), |(mut input, mut current)| async move {
+            let slice = self.read_slice(&mut input, &mut current).await?;
+            Ok::<_, DataFusionError>(slice.map(|slice| (slice, (input, current))))
+        });
+        tokio::pin!(slices);
         let mut jobs = FuturesUnordered::new();
-        let mut current = None;
         let mut eof = false;
         while !eof || !jobs.is_empty() {
             let output = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => break,
                 Some(output) = jobs.next(), if !jobs.is_empty() => output?,
-                next = self.read_slice(&mut input, &mut current),
+                next = slices.try_next(),
                     if !eof && jobs.len() < self.dispatch.inflight_limit =>
                 {
                     let Some(slice) = next? else {
                         eof = true;
                         continue;
                     };
-                    if !slice.prompts.is_empty() {
+                    if slice.batch.is_some() {
                         jobs.push(self.next_slice(slice));
                         continue;
                     }
@@ -638,17 +649,40 @@ impl Driver {
             is_media: matches!(secondary, SecondaryInput::Media(_)),
             require_media: self.media().is_some_and(|media| media.unwrap_envelope),
         };
-        let jobs = inputs.jobs(self.dispatch.kind, self.dispatch.batch_size)?;
-        if jobs.is_empty() {
-            return self.append_output(
-                rows,
-                new_null_array(self.value_type(), rows.num_rows()),
-                std::iter::empty(),
-            );
-        }
-        let jobs = iter(jobs)
-            .map(|job| self.run_group(&inputs, job))
-            .buffer_unordered(self.dispatch.inflight_limit);
+        let groups = inputs.groups(self.dispatch.kind)?.into_iter();
+        let inputs = &inputs;
+        let batches = try_unfold(
+            (groups, None, None),
+            |(mut groups, mut current, mut carry)| async move {
+                while let Some((query_row, mut rows)) = current.take().or_else(|| {
+                    groups
+                        .next()
+                        .map(|group| (group.query_row, group.rows.into_iter()))
+                }) {
+                    let query = query_row
+                        .map(|row| text_at(inputs.text, row))
+                        .transpose()?
+                        .flatten();
+                    let batch = self
+                        .prepare_batch(inputs, query, &mut rows, &mut carry)
+                        .await?;
+                    if batch.len() != 0 {
+                        let query = query
+                            .filter(|_| !batch.entries.is_empty())
+                            .map(str::to_owned);
+                        return Ok(Some((
+                            (query, batch),
+                            (groups, Some((query_row, rows)), carry),
+                        )));
+                    }
+                }
+                Ok::<_, DataFusionError>(None)
+            },
+        )
+        .boxed();
+        let jobs = batches
+            .map_ok(|(query, batch)| self.run_batch(query, batch))
+            .try_buffer_unordered(self.dispatch.inflight_limit);
         tokio::pin!(jobs);
         // Restore input row order after grouping by query and running jobs concurrently.
         let mut selection = vec![(0, 0); rows.num_rows()];
@@ -672,90 +706,172 @@ impl Driver {
         )
     }
 
-    async fn run_group(
+    async fn prepare_batch(
         &self,
         inputs: &GroupedInputs<'_>,
-        job: BatchJob,
-    ) -> Result<(Vec<usize>, DecodedOutputs)> {
-        let mut tracking = TrackCancellation {
-            counter: &self.metrics.cancelled_requests,
-            pending: true,
+        query: Option<&str>,
+        rows: &mut (impl Iterator<Item = usize> + Send),
+        carry: &mut Option<PreparedRow>,
+    ) -> Result<PreparedBatch> {
+        let mut batch = PreparedBatch {
+            indices: Vec::new(),
+            entries: Vec::new(),
+            errors: Vec::new(),
+            tracking: TrackCancellation {
+                counter: self.metrics.cancelled_requests.clone(),
+                pending: true,
+            },
         };
-        let mut indices = Vec::with_capacity(job.rows.len());
-        let mut entries = Vec::with_capacity(job.rows.len());
-        let mut media_errors = Vec::new();
-        for row in job.rows {
-            let media = if inputs.is_media && has_value(inputs.second, row) {
-                match self.resolve_media(inputs.second, row).await {
-                    Ok(media) => media,
-                    Err(error) => {
-                        if let Err(failure) = self.handle_failure(&error, 1) {
-                            tracking.pending = false;
-                            return Err(failure);
+        let limit = if inputs.is_media || query.is_some() {
+            self.dispatch.options.batch_byte_limit()
+        } else {
+            u64::MAX
+        };
+        let query_bytes = query.map_or(0, |query| query.len() as u64);
+        let mut bytes = query_bytes;
+        let packed: Result<()> = async {
+            while batch.len() < self.dispatch.batch_size {
+                let prepared = if let Some(prepared) = carry.take() {
+                    prepared
+                } else {
+                    let Some(row) = rows.next() else { break };
+                    let text = match query {
+                        None => text_at(inputs.text, row)?,
+                        Some(_) if !inputs.is_media => text_at(inputs.second, row)?,
+                        _ => None,
+                    };
+                    let media = inputs.is_media.then_some(inputs.second);
+                    match self.prepare_row(row, text, media, query_bytes, limit).await {
+                        Ok(prepared) => prepared,
+                        Err(error) => {
+                            self.handle_failure(&error, 1)?;
+                            batch.errors.push((row, error));
+                            continue;
                         }
-                        media_errors.push((row, error));
-                        continue;
                     }
+                };
+                if prepared.bytes > limit - bytes {
+                    // The next request can reuse this row without resolving it again.
+                    *carry = Some(prepared);
+                    break;
                 }
-            } else {
-                Vec::new()
-            };
-            let text = match job.query {
-                None => text_at(inputs.text, row)?,
-                Some(_) if !inputs.is_media => text_at(inputs.second, row)?,
-                _ => None,
+                bytes += prepared.bytes;
+                batch.indices.push(prepared.row);
+                batch.entries.push(prepared.entry);
+                if bytes == limit {
+                    break;
+                }
             }
-            .map(str::to_owned);
-            indices.push(row);
-            entries.push(LlmEmbedInput { text, media });
+            Ok(())
         }
+        .await;
+        batch.tracking.pending = packed.is_ok() && !batch.indices.is_empty();
+        packed?;
+        Ok(batch)
+    }
+
+    async fn prepare_row(
+        &self,
+        row: usize,
+        text: Option<&str>,
+        media: Option<&dyn Array>,
+        query_bytes: u64,
+        limit: u64,
+    ) -> std::result::Result<PreparedRow, LlmBackendError> {
+        let check = |bytes: u64| {
+            if query_bytes.saturating_add(bytes) > limit {
+                Err(LlmBackendError::Permanent {
+                    status: None,
+                    message: format!("input row exceeds max_batch_bytes {limit}"),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        let text_bytes = text.map_or(0, |text| text.len() as u64);
+        check(text_bytes)?;
+        let media = if let Some(media) = media.filter(|media| has_value(*media, row)) {
+            self.resolve_media(media, row).await?
+        } else {
+            Vec::new()
+        };
+        let bytes = media.iter().fold(text_bytes, |bytes, media| {
+            bytes.saturating_add(media.bytes.len() as u64)
+        });
+        check(bytes)?;
+        Ok(PreparedRow {
+            row,
+            entry: LlmEmbedInput {
+                text: text.map(str::to_owned),
+                media,
+            },
+            bytes,
+        })
+    }
+
+    async fn run_batch(
+        &self,
+        query: Option<String>,
+        batch: PreparedBatch,
+    ) -> Result<(Vec<usize>, DecodedOutputs)> {
+        let PreparedBatch {
+            indices,
+            entries,
+            mut errors,
+            mut tracking,
+        } = batch;
         if entries.is_empty() {
-            tracking.pending = false;
             return Ok((
                 indices,
                 DecodedOutputs {
                     values: new_null_array(self.value_type(), 0),
-                    row_errors: media_errors,
+                    row_errors: errors,
                 },
             ));
         }
 
-        let query = job
-            .query
-            .map(|row| text_at(inputs.text, row))
-            .transpose()?
-            .flatten();
-        let request = self.group_request(query, entries);
+        let request = self.build_request(query, entries);
         let response = self
             .dispatch
             .generate(&request, &self.metrics, &self.cancel, false)
             .await;
         let decoded = match response {
             Ok(response) => {
-                tracking.pending = false;
-                let mut decoded =
-                    self.decode_outputs(response, indices.iter().copied())?;
+                let decoded = self.decode_response(response, &request, &indices).await;
+                tracking.pending = decoded.as_ref().is_ok_and(|decoded| {
+                    decoded
+                        .row_errors
+                        .iter()
+                        .any(|(_, error)| matches!(error, LlmBackendError::Cancelled))
+                });
+                let decoded = decoded?;
                 for (_, error) in &decoded.row_errors {
-                    tracking.pending |= matches!(error, LlmBackendError::Cancelled);
                     self.handle_failure(error, 1)?;
                 }
-                decoded.row_errors.extend(media_errors);
-                decoded
+                errors.extend(decoded.row_errors);
+                decoded.values
             }
             Err(error) => {
                 tracking.pending = matches!(error, LlmBackendError::Cancelled);
                 self.handle_failure(&error, indices.len())?;
-                media_errors.extend(indices.iter().map(|&row| (row, error.clone())));
-                DecodedOutputs {
-                    values: new_null_array(self.value_type(), indices.len()),
-                    row_errors: media_errors,
-                }
+                errors.extend(indices.iter().map(|&row| (row, error.clone())));
+                new_null_array(self.value_type(), indices.len())
             }
         };
-        Ok((indices, decoded))
+        Ok((
+            indices,
+            DecodedOutputs {
+                values: decoded,
+                row_errors: errors,
+            },
+        ))
     }
 
-    fn group_request(&self, query: Option<&str>, entries: Vec<LlmEmbedInput>) -> Request {
+    fn build_request(
+        &self,
+        query: Option<String>,
+        entries: Vec<LlmEmbedInput>,
+    ) -> Request {
         let model = self.dispatch.model.clone();
         let options = Arc::clone(&self.dispatch.options);
         if let Some(query) = query {
@@ -768,16 +884,22 @@ impl Driver {
                 .collect();
             Request::Rerank(LlmRerankRequest {
                 model,
-                query: query.to_owned(),
+                query,
                 documents,
                 options,
             })
-        } else if entries.iter().all(|entry| entry.media.is_empty()) {
-            let media = vec![None; entries.len()];
-            let prompts = entries
+        } else if self.dispatch.kind == TaskKind::Vision
+            || entries.iter().all(|entry| entry.media.is_empty())
+        {
+            let (prompts, media) = entries
                 .into_iter()
-                .map(|entry| entry.text.expect("text-only input has text"))
-                .collect();
+                .map(|entry| {
+                    (
+                        entry.text.expect("prompt input has text"),
+                        (!entry.media.is_empty()).then_some(entry.media),
+                    )
+                })
+                .unzip();
             Request::Prompts(LlmRequest {
                 model,
                 prompts,
@@ -804,7 +926,7 @@ impl Driver {
             };
             if rows.num_rows() != 0 {
                 let values = self.prompt.evaluate(&rows)?.into_array(rows.num_rows())?;
-                let media = if values.null_count() == rows.num_rows() {
+                let media = if values.logical_null_count() == rows.num_rows() {
                     None
                 } else {
                     self.media()
@@ -816,115 +938,75 @@ impl Driver {
                     values,
                     media,
                     offset: 0,
+                    carry: None,
                 });
             }
         }
         let batch = current.as_mut().unwrap();
-        let slice = batch.next_slice(self.dispatch.batch_size)?;
+        let range = batch.slice_range(self.dispatch.batch_size);
+        let start = range.start;
+        let prepared = if batch.skip_row(start) {
+            batch.offset = range.end;
+            None
+        } else {
+            let inputs = GroupedInputs {
+                text: batch.values.as_ref(),
+                second: batch
+                    .media
+                    .as_deref()
+                    .unwrap_or_else(|| batch.values.as_ref()),
+                is_media: batch.media.is_some(),
+                require_media: false,
+            };
+            // A row that did not fit the last request has already been resolved.
+            let mut rows = start + usize::from(batch.carry.is_some())..range.end;
+            let mut prepared = self
+                .prepare_batch(&inputs, None, &mut rows, &mut batch.carry)
+                .await?;
+            batch.offset += prepared.len();
+            for row in &mut prepared.indices {
+                *row -= start;
+            }
+            for (row, _) in &mut prepared.errors {
+                *row -= start;
+            }
+            Some(prepared)
+        };
+        let slice = PromptSlice {
+            rows: batch.rows.slice(start, batch.offset - start),
+            batch: prepared,
+        };
         if batch.offset == batch.rows.num_rows() {
             *current = None;
         }
         Ok(Some(slice))
     }
 
-    fn next_slice(
-        &self,
-        slice: PromptSlice,
-    ) -> impl Future<Output = Result<RecordBatch>> + '_ {
-        let mut tracking = TrackCancellation {
-            counter: &self.metrics.cancelled_requests,
-            pending: true,
-        };
-        async move {
-            let PromptSlice {
-                rows,
-                prompts,
-                media,
-            } = slice;
-            let mut media_errors = Vec::new();
-            let mut indices = Vec::new();
-            // Media reads belong to the queued job so polling another completed
-            // slice cannot interrupt a read after advancing the input cursor.
-            let (prompts, resolved_media) = if let Some(media) = media {
-                let mut ready = Vec::with_capacity(prompts.len());
-                let mut resolved = Vec::with_capacity(prompts.len());
-                for (row, prompt) in prompts.into_iter().enumerate() {
-                    match self.resolve_media(media.as_ref(), row).await {
-                        Ok(value) => {
-                            indices.push(Some(ready.len() as u64));
-                            ready.push(prompt);
-                            resolved.push(Some(value));
-                        }
-                        Err(error) => {
-                            if let Err(error) = self.handle_failure(&error, 1) {
-                                tracking.pending = false;
-                                drop(tracking);
-                                return Err(error);
-                            }
-                            indices.push(None);
-                            media_errors.push((row, error));
-                        }
-                    }
-                }
-                (ready, resolved)
-            } else {
-                let resolved = vec![None; prompts.len()];
-                (prompts, resolved)
-            };
-            let count = prompts.len();
-            if count == 0 {
-                tracking.pending = false;
-                drop(tracking);
-                let nulls = new_null_array(self.value_type(), rows.num_rows());
-                return self.append_output(
-                    &rows,
-                    nulls,
-                    media_errors.iter().map(|(row, error)| (*row, error)),
-                );
+    async fn next_slice(&self, slice: PromptSlice) -> Result<RecordBatch> {
+        let PromptSlice { rows, batch } = slice;
+        let (
+            indices,
+            DecodedOutputs {
+                mut values,
+                row_errors,
+            },
+        ) = self
+            .run_batch(None, batch.expect("inference slice was prepared"))
+            .await?;
+        if indices.is_empty() {
+            values = new_null_array(self.value_type(), rows.num_rows());
+        } else if indices.len() != rows.num_rows() {
+            let mut selection = vec![None; rows.num_rows()];
+            for (index, row) in indices.into_iter().enumerate() {
+                selection[row] = Some(index as u64);
             }
-            let request = Request::Prompts(LlmRequest {
-                model: self.dispatch.model.clone(),
-                prompts,
-                media: resolved_media,
-                options: Arc::clone(&self.dispatch.options),
-            });
-            let response = self
-                .dispatch
-                .generate(&request, &self.metrics, &self.cancel, false)
-                .await;
-            match response {
-                Ok(response) => {
-                    let indices =
-                        (!media_errors.is_empty()).then(|| UInt64Array::from(indices));
-                    let decoded = self
-                        .decode_response(
-                            response,
-                            &request,
-                            indices.as_ref(),
-                            rows.num_rows(),
-                        )
-                        .await;
-                    tracking.pending = decoded.as_ref().is_ok_and(|decoded| {
-                        decoded
-                            .row_errors
-                            .iter()
-                            .any(|(_, error)| matches!(error, LlmBackendError::Cancelled))
-                    });
-                    drop(tracking);
-                    self.append_response(&rows, decoded?, indices.as_ref(), &media_errors)
-                }
-                Err(error) => {
-                    tracking.pending = matches!(error, LlmBackendError::Cancelled);
-                    drop(tracking);
-                    self.handle_failure(&error, count)?;
-                    let nulls = new_null_array(self.value_type(), rows.num_rows());
-                    let row_errors = (0..rows.num_rows())
-                        .map(|row| (row, &error))
-                        .chain(media_errors.iter().map(|(row, error)| (*row, error)));
-                    self.append_output(&rows, nulls, row_errors)
-                }
-            }
+            values = take(values.as_ref(), &UInt64Array::from(selection), None)?;
         }
+        self.append_output(
+            &rows,
+            values,
+            row_errors.iter().map(|(row, error)| (*row, error)),
+        )
     }
 
     async fn resolve_media(
@@ -950,50 +1032,21 @@ impl Driver {
                 .map(|item| MediaSource::at(values, item, list.is_some()))
                 .collect::<Result<Vec<_>>>()?;
             let plan = self.media();
-            let resolver = plan.and_then(|media| media.resolver.as_deref());
-            let inline_mime = plan.and_then(|media| media.inline_mime.as_deref());
-            let limit = options.media_byte_limit();
-            let row_limit = options.row_media_byte_limit();
-            let mut remaining = row_limit;
-            let mut output_remaining = row_limit;
-            let mut images = Vec::with_capacity(references.len());
-            for media in references {
-                let in_memory = matches!(media, MediaSource::InMemory(_));
-                if let MediaSource::Reference(reference) = &media
-                    && matches!(reference.mime.as_deref(), Some("video/h264" | "video/hevc"))
-                {
-                    return exec_err!("video samples require decoding to images before inference");
-                }
-                let mut resolved =
-                    media.resolve(resolver, limit.min(remaining)).await?;
-                let size = resolved.bytes.len() as u64;
-                if size > limit {
-                    return exec_err!("resolved media exceeds max_bytes {limit}");
-                }
-                if size > remaining {
-                    return exec_err!(
-                        "resolved media exceeds max_row_media_bytes {row_limit}"
-                    );
-                }
-                remaining -= size;
-                if in_memory {
-                    resolved.mime = inline_mime
-                        .or_else(|| super::image::detect_mime(&resolved.bytes))
-                        .map(str::to_owned);
-                }
-                if let Some(edge) = options.image_max_edge {
-                    resolved = super::image::prepare(resolved, edge, options).await?;
-                    let size = resolved.bytes.len() as u64;
-                    if size > limit {
-                        return exec_err!("preprocessed media exceeds max_bytes {limit}");
-                    }
-                    output_remaining = output_remaining.checked_sub(size).ok_or_else(|| {
-                        exec_datafusion_err!("preprocessed media exceeds max_row_media_bytes {row_limit}")
-                    })?;
-                }
-                images.push(resolved);
+            if references.iter().any(|source| {
+                matches!(source, MediaSource::Reference(reference)
+                    if matches!(reference.mime.as_deref(), Some("video/h264" | "video/hevc")))
+            }) {
+                return exec_err!("video samples require decoding to images before inference");
             }
-            Ok(images)
+            MediaRow {
+                item_limit: options.media_byte_limit(),
+                row_limit: options.row_media_byte_limit(),
+                inline_mime: plan.and_then(|media| media.inline_mime.as_deref()),
+                preprocess: options.image_max_edge.map(|edge| (edge, options.as_ref())),
+                media_reads: None,
+            }
+            .resolve(references, plan.and_then(|media| media.resolver.as_deref()))
+            .await
         }
         .await;
         result.map_err(|error| LlmBackendError::media_error(&error))
@@ -1052,12 +1105,9 @@ impl Driver {
         &self,
         response: Outputs,
         request: &Request,
-        indices: Option<&UInt64Array>,
-        row_count: usize,
+        indices: &[usize],
     ) -> Result<DecodedOutputs> {
-        let output_rows = (0..row_count)
-            .filter(|&row| indices.is_none_or(|indices| indices.is_valid(row)));
-        let decoded = self.decode_outputs(response, output_rows)?;
+        let decoded = self.decode_outputs(response, indices.iter().copied())?;
         let Request::Prompts(request) = request else {
             return Ok(decoded);
         };
@@ -1071,8 +1121,10 @@ impl Driver {
         let mut arrays = vec![decoded.values];
         let mut row_errors = Vec::new();
         'row: for (row, mut error) in decoded.row_errors {
-            // Vision rows with failed media reads were removed before dispatch.
-            let index = indices.map_or(row, |indices| indices.value(row) as usize);
+            // Inputs remain ordered, including when some rows failed preparation.
+            let index = indices
+                .binary_search(&row)
+                .expect("decoded row was submitted");
             let retry = Request::Prompts(LlmRequest {
                 model: request.model.clone(),
                 prompts: vec![request.prompts[index].clone()],
@@ -1113,33 +1165,6 @@ impl Driver {
             interleave(&arrays, &selection)?
         };
         Ok(DecodedOutputs { values, row_errors })
-    }
-
-    fn append_response(
-        &self,
-        rows: &RecordBatch,
-        decoded: DecodedOutputs,
-        indices: Option<&UInt64Array>,
-        media_errors: &[(usize, LlmBackendError)],
-    ) -> Result<RecordBatch> {
-        let DecodedOutputs {
-            mut values,
-            row_errors,
-        } = decoded;
-        for (_, error) in &row_errors {
-            self.handle_failure(error, 1)?;
-        }
-        if let Some(indices) = indices {
-            values = take(values.as_ref(), indices, None)?;
-        }
-        self.append_output(
-            rows,
-            values,
-            media_errors
-                .iter()
-                .chain(&row_errors)
-                .map(|(row, error)| (*row, error)),
-        )
     }
 
     fn append_output<'a>(
@@ -1207,46 +1232,64 @@ struct GroupedInputs<'a> {
     require_media: bool,
 }
 
-struct BatchJob {
-    query: Option<usize>,
+struct BatchGroup {
+    query_row: Option<usize>,
     rows: Vec<usize>,
 }
 
+struct PreparedRow {
+    row: usize,
+    entry: LlmEmbedInput,
+    bytes: u64,
+}
+
+struct PreparedBatch {
+    indices: Vec<usize>,
+    entries: Vec<LlmEmbedInput>,
+    errors: RowErrors,
+    tracking: TrackCancellation,
+}
+
+impl PreparedBatch {
+    fn len(&self) -> usize {
+        self.indices.len() + self.errors.len()
+    }
+}
+
 impl GroupedInputs<'_> {
-    fn jobs(&self, kind: TaskKind, batch_size: usize) -> Result<Vec<BatchJob>> {
-        let groups = if kind == TaskKind::Rerank {
-            let mut positions = HashMap::new();
-            let mut groups: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
-            for row in 0..self.text.len() {
-                if has_value(self.second, row)
-                    && let Some(query) = text_at(self.text, row)?
-                {
-                    let index = *positions.entry(query).or_insert_with(|| {
-                        let index = groups.len();
-                        groups.push((Some(row), Vec::new()));
-                        index
-                    });
-                    groups[index].1.push(row);
-                }
-            }
-            groups
-        } else {
+    fn groups(&self, kind: TaskKind) -> Result<Vec<BatchGroup>> {
+        if kind != TaskKind::Rerank {
             let rows = (0..self.text.len())
                 .filter(|&row| {
                     has_value(self.second, row)
                         || !self.require_media && has_value(self.text, row)
                 })
                 .collect();
-            vec![(None, rows)]
-        };
-        let mut jobs = Vec::new();
-        for (query, rows) in groups {
-            jobs.extend(rows.chunks(batch_size).map(|rows| BatchJob {
-                query,
-                rows: rows.to_vec(),
-            }));
+            return Ok(vec![BatchGroup {
+                query_row: None,
+                rows,
+            }]);
         }
-        Ok(jobs)
+
+        // Model and options belong to the dispatch, so only the query varies.
+        let mut positions = HashMap::new();
+        let mut groups = Vec::new();
+        for row in 0..self.text.len() {
+            if has_value(self.second, row)
+                && let Some(query) = text_at(self.text, row)?
+            {
+                let index = *positions.entry(query).or_insert_with(|| {
+                    let index = groups.len();
+                    groups.push(BatchGroup {
+                        query_row: Some(row),
+                        rows: Vec::new(),
+                    });
+                    index
+                });
+                groups[index].rows.push(row);
+            }
+        }
+        Ok(groups)
     }
 }
 
@@ -1321,36 +1364,123 @@ impl<'a> MediaSource<'a> {
         };
         Ok(Self::InMemory(binary))
     }
+}
 
+pub(super) struct MediaRow<'a> {
+    pub(super) item_limit: u64,
+    pub(super) row_limit: u64,
+    pub(super) inline_mime: Option<&'a str>,
+    pub(super) preprocess: Option<(u32, &'a LlmOptions)>,
+    pub(super) media_reads: Option<&'a Count>,
+}
+
+impl MediaRow<'_> {
     pub(super) async fn resolve(
-        self,
+        &self,
+        sources: Vec<MediaSource<'_>>,
         resolver: Option<&dyn MediaResolver>,
-        max_bytes: u64,
-    ) -> Result<ResolvedMedia> {
-        match self {
-            Self::InMemory(bytes) => {
-                if bytes.len() as u64 > max_bytes {
-                    return exec_err!(
-                        "in-memory media exceeds the remaining byte limit {max_bytes}"
-                    );
+    ) -> Result<Vec<ResolvedMedia>> {
+        let mut output = Vec::with_capacity(sources.len());
+        let mut sources = sources.into_iter().peekable();
+        let mut refs = Vec::new();
+        let mut inputs = Vec::new();
+        let mut remaining = self.row_limit;
+        let mut output_remaining = self.row_limit;
+        while let Some(source) = sources.next() {
+            let limit = self.item_limit.min(remaining);
+            match source {
+                MediaSource::InMemory(bytes) => {
+                    self.bytes_left(bytes.len() as u64, remaining, "in-memory")?;
+                    inputs.push(ResolvedMedia {
+                        bytes: Bytes::copy_from_slice(bytes),
+                        mime: self
+                            .inline_mime
+                            .or_else(|| super::image::detect_mime(bytes))
+                            .map(str::to_owned),
+                        etag: None,
+                    });
                 }
-                Ok(ResolvedMedia {
-                    bytes: Bytes::copy_from_slice(bytes),
-                    mime: None,
-                    etag: None,
-                })
+                MediaSource::Reference(media) => {
+                    let resolver = resolver.ok_or_else(|| {
+                        exec_datafusion_err!(
+                            "media URI requires a media resolver extension in SessionConfig"
+                        )
+                    })?;
+                    let known_len = if resolver.exact_bounded_reads() {
+                        media.byte_len
+                    } else {
+                        None
+                    };
+                    refs.push(media);
+                    if let Some(len) = known_len {
+                        let mut available =
+                            self.bytes_left(len, remaining, "resolved")?;
+                        // A transcode can expand its input. Reserve a full item
+                        // limit for each output before fetching multiple inputs.
+                        while self.preprocess.is_none()
+                            || (refs.len() as u64 + 1).saturating_mul(self.item_limit)
+                                <= output_remaining
+                        {
+                            let Some(MediaSource::Reference(next)) = sources.next_if(|source| {
+                                matches!(source, MediaSource::Reference(next)
+                                    if next.byte_len.is_some_and(|len| len <= available.min(self.item_limit)))
+                            }) else {
+                                break;
+                            };
+                            available -= next.byte_len.unwrap();
+                            refs.push(next);
+                        }
+                    }
+                    if let Some(reads) = self.media_reads {
+                        reads.add(refs.len());
+                    }
+                    inputs = resolver.resolve_batch(&refs, Some(limit)).await?;
+                    if inputs.len() != refs.len() {
+                        return exec_err!(
+                            "media resolver returned {} results for {} references",
+                            inputs.len(),
+                            refs.len()
+                        );
+                    }
+                    for (input, reference) in inputs.iter_mut().zip(refs.drain(..)) {
+                        if known_len.is_some()
+                            && reference.byte_len != Some(input.bytes.len() as u64)
+                        {
+                            return exec_err!(
+                                "media resolver returned an unexpected byte length"
+                            );
+                        }
+                        input.mime = input.mime.take().or(reference.mime);
+                    }
+                }
             }
-            Self::Reference(media) => {
-                let resolver = resolver.ok_or_else(|| {
-                    exec_datafusion_err!(
-                        "media URI requires a media resolver extension in SessionConfig"
-                    )
-                })?;
-                let mut resolved = resolver.resolve(&media, Some(max_bytes)).await?;
-                resolved.mime = resolved.mime.or(media.mime);
-                Ok(resolved)
+            for mut input in inputs.drain(..) {
+                remaining =
+                    self.bytes_left(input.bytes.len() as u64, remaining, "resolved")?;
+                if let Some((edge, options)) = self.preprocess {
+                    input = super::image::prepare(input, edge, options).await?;
+                    output_remaining = self.bytes_left(
+                        input.bytes.len() as u64,
+                        output_remaining,
+                        "preprocessed",
+                    )?;
+                }
+                output.push(input);
             }
         }
+        Ok(output)
+    }
+
+    fn bytes_left(&self, size: u64, remaining: u64, stage: &str) -> Result<u64> {
+        if size > self.item_limit {
+            return exec_err!("{stage} media exceeds max_bytes {}", self.item_limit);
+        }
+        remaining.checked_sub(size).ok_or_else(|| {
+            exec_datafusion_err!(
+                "{stage} media exceeds max_row_media_bytes {}",
+                self.row_limit
+            )
+        })
     }
 }
 
@@ -1392,71 +1522,30 @@ struct PromptBatch {
     values: ArrayRef,
     media: Option<ArrayRef>,
     offset: usize,
+    carry: Option<PreparedRow>,
 }
 
 struct PromptSlice {
     rows: RecordBatch,
-    prompts: Vec<String>,
-    media: Option<ArrayRef>,
+    batch: Option<PreparedBatch>,
 }
 
 impl PromptBatch {
-    fn next_slice(&mut self, batch_size: usize) -> Result<PromptSlice> {
+    fn skip_row(&self, row: usize) -> bool {
+        !has_value(self.values.as_ref(), row)
+            || self
+                .media
+                .as_ref()
+                .is_some_and(|media| !has_value(media.as_ref(), row))
+    }
+
+    fn slice_range(&self, batch_size: usize) -> Range<usize> {
         let start = self.offset;
         let end = start + (self.rows.num_rows() - start).min(batch_size);
-        let skip_row = |row| {
-            self.values.is_null(row)
-                || self
-                    .media
-                    .as_ref()
-                    .is_some_and(|media| !has_value(media.as_ref(), row))
-        };
-        let skipped = skip_row(start);
+        let skipped = self.skip_row(start);
         let end = (start + 1..end)
-            .find(|&row| skip_row(row) != skipped)
+            .find(|&row| self.skip_row(row) != skipped)
             .unwrap_or(end);
-        let indices = start..end;
-        let prompts = if skipped {
-            Vec::new()
-        } else {
-            match self.values.data_type() {
-                DataType::Utf8 => {
-                    let array =
-                        self.values.as_any().downcast_ref::<StringArray>().unwrap();
-                    indices.map(|row| array.value(row).to_owned()).collect()
-                }
-                DataType::LargeUtf8 => {
-                    let array = self
-                        .values
-                        .as_any()
-                        .downcast_ref::<LargeStringArray>()
-                        .unwrap();
-                    indices.map(|row| array.value(row).to_owned()).collect()
-                }
-                DataType::Utf8View => {
-                    let array = self
-                        .values
-                        .as_any()
-                        .downcast_ref::<StringViewArray>()
-                        .unwrap();
-                    indices.map(|row| array.value(row).to_owned()).collect()
-                }
-                kind => {
-                    return internal_err!("LlmExec expected a string prompt, got {kind}");
-                }
-            }
-        };
-        self.offset = end;
-        let len = end - start;
-        let media = if skipped {
-            None
-        } else {
-            self.media.as_ref().map(|media| media.slice(start, len))
-        };
-        Ok(PromptSlice {
-            rows: self.rows.slice(start, len),
-            prompts,
-            media,
-        })
+        start..end
     }
 }

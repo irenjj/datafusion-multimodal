@@ -51,7 +51,8 @@ use tokio::sync::Semaphore;
 use super::image_ops::{ImageCrop, ImageGrid, ImageTranscode};
 use super::logical::{is_binary, is_media_ref, media_item};
 use super::stream::{
-    MediaSource, configured_media_resolver, has_value, media_list_at, output_envelope,
+    MediaRow, MediaSource, configured_media_resolver, has_value, media_list_at,
+    output_envelope,
 };
 use super::{CancellationToken, LlmBackendError, OnError};
 use crate::mp4::clip_op::Mp4Clip;
@@ -976,22 +977,15 @@ impl TransformWork {
         let permit = Arc::clone(&self.slots).acquire_owned().await.map_err(|_| {
             DataFusionError::Execution("media transform semaphore closed".into())
         })?;
-        let mut inputs = Vec::with_capacity(sources.len());
-        let mut remaining = MAX_ROW_BYTES;
-        for source in sources {
-            if matches!(source, MediaSource::Reference(_)) && self.resolver.is_some() {
-                self.media_reads.add(1);
-            }
-            let limit = remaining.min(MAX_ITEM_BYTES);
-            let resolved = source.resolve(self.resolver.as_deref(), limit).await?;
-            if resolved.bytes.len() as u64 > limit {
-                return exec_err!(
-                    "resolved media exceeds the remaining byte limit {limit}"
-                );
-            }
-            remaining -= resolved.bytes.len() as u64;
-            inputs.push(resolved);
+        let inputs = MediaRow {
+            item_limit: MAX_ITEM_BYTES,
+            row_limit: MAX_ROW_BYTES,
+            inline_mime: None,
+            preprocess: None,
+            media_reads: Some(&self.media_reads),
         }
+        .resolve(sources, self.resolver.as_deref())
+        .await?;
 
         let options = OpOptions {
             arguments,

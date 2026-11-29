@@ -518,13 +518,66 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features sessio
 
 ## AI object store range coalescing
 
+### Resolver behavior before SQL integration
+
 `ObjectStoreMediaResolver::resolve_batch` groups nonempty bounded ranges by store instance (`Arc` pointer identity) and object path, then sorts by start offset. It merges overlapping or nearby reads while the gap is at most 1 MiB and the combined span is at most 16 MiB by default. `with_coalesce_limits` sets both thresholds in bytes. A zero span disables coalescing. The requested `max_bytes` applies to each reference. Results retain the original order and eligible ranges share the merged response's byte buffer. Each range independently checks its ETag and uses the store's content type or the reference's MIME type. Failed or mismatched spans and ineligible ranges fall back to `resolve` in input order.
 
 Separate `Arc` instances for the same backing store create distinct groups. `MediaTransformExec` calls `resolve` per reference within each row, so its SQL path does not use coalescing yet.
 
+### SQL executor integration
+
+The row media preparation shared by `MediaTransformExec` and `LlmExec` calls `MediaResolver::resolve_batch` before image transforms or provider dispatch. This enables coalescing for `image_grid`, multi-image `vlm`, multimodal `embed`, and media `rerank`. Eligible consecutive references within a row are submitted together when the resolver guarantees exact bounded reads and the item and row budgets permit it. The default trait implementation still resolves each reference in order.
+
+`ObjectStoreMediaResolver::resolve_batch` first groups nonempty bounded ranges by URI route (scheme and authority) and decoded object `Path`. It uses `Arc::ptr_eq` to validate the store binding for every reference in a group. Different routes can share a read if they resolve to the same store instance for that path. References whose store equivalence cannot be established use individual reads.
+
+Within each group, the resolver sorts ranges by offset and merges overlapping or nearby reads. The default maximum gap is 1 MiB and maximum span is 16 MiB. `with_coalesce_limits` sets both thresholds in bytes. A zero span disables coalescing. The requested `max_bytes` applies to each reference. Results retain input order and slices can share the merged response's byte buffer. Each range checks its own ETag and uses the store's content type or the reference's MIME type. Failed or mismatched spans and ineligible ranges fall back to individual resolution in input order.
+
 ```bash
 cargo nextest run --locked --cargo-profile ci -p datafusion-ai --no-default-features --features runtime --test media_batch
 ```
+
+## AI byte microbatching and reranking
+
+`max_batch_bytes` applies to vision with media, multimodal embedding, and text or media reranking. It accepts integer byte counts from 1 byte to 256 MiB and defaults to 16 MiB. The executor counts the UTF-8 bytes of row text and the media bytes after resolution and any image transcode. Each rerank request counts its common query once. This is an input payload budget before transport encoding. The executor seals a batch at the effective row or byte limit and reuses the prepared row that would exceed the remaining room in the next request. A row larger than the whole budget follows `on_error`. With `envelope`, the row gets a non-retryable error and other rows continue.
+
+Within one input record batch, rerank groups rows with identical query strings for the same model and options. Each request respects its row cap, including the provider's limit, and the byte budget. NULL query or candidate rows skip inference, and the executor restores results to input row order. The backend must return one result per document and scores must be finite Float32 values. The HTTP backend requires exactly one index in the range `0..document_count` for each document. It restores index order, rejects missing, duplicate and out-of-range indices, and reports invalid scores as row errors. The IPC backend uses `row_id` coverage for the same alignment.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session,http --test media_batch_exec --test microbatch_http
+```
+
+## AI Arrow IPC over Unix domain sockets
+
+On Unix, the `runtime` feature exposes `datafusion_ai::llm::{ArrowIpcBackend, ArrowIpcConfig, ArrowIpcConnectionReuse}`. Register `ArrowIpcBackend::try_new(ArrowIpcConfig::new(socket_path))` with the provider registry and select it with the SQL `provider` option.
+
+`df-ai-ipc-v1` uses an 18-byte big-endian header. Bytes 0–7 are ASCII `DF-AIIPC`, bytes 8–9 are UInt16 version `1`, bytes 10–13 are the UInt32 UTF-8 JSON metadata length, and bytes 14–17 are the UInt32 Arrow stream length. The request metadata carries `task_kind`, `model`, `options_json`, `response_schema`, and `request_id`. Replies use a zero metadata length. Each peer checks the header lengths before buffering the payload. Arrow streams default to a 64 MiB limit per direction with a configurable maximum of 256 MiB. Metadata is capped at 1 MiB.
+
+The request schema is `row_id: UInt32`, `prompt: Utf8`, nullable `candidate: Utf8`, and `media: List<Struct<bytes: Binary, mime_type: Utf8, uri: Utf8?>>`. Media list items are non-null and contain the raw bytes and MIME type. The response schema starts with non-null `row_id: UInt32` followed by nullable `text: Utf8`, `embedding: FixedSizeList<Float32, D>`, `score: Float32`, `error_code: Utf8`, `error_message: Utf8`, `input_tokens: UInt64`, and `output_tokens: UInt64`. The embedding dimension `D` is the requested dimension for embed and zero for other tasks. Both lists use a non-null child field named `item`. Each peer checks for continuation markers, an explicit end marker, and uncompressed record batches with fixed schemas and no dictionaries. Replies must contain each request `row_id` exactly once. Rust restores input order and classifies and sanitizes row errors before applying the SQL error policy.
+
+Each attempt uses one socket with a default 30-second Rust transport deadline across connect, write, and read. SQL applies its own attempt timeout and the sidecar has its own deadline. Cancellation or dropping the SQL stream closes the socket and returns executor permits. The sidecar cancels its inference coroutine when it observes a disconnect.
+
+Start the CPU Echo backend with Python 3.10 or newer. The sidecar itself uses only the standard library and `pyarrow`. An application can implement `ArrowIpcGpuServer.infer_batch(meta, table)` for its own model. Use a private socket directory. See the [sidecar usage and protocol guide](../crates/ai/python/README.md).
+
+```bash
+socket_dir=$(mktemp -d)
+python3 -B crates/ai/python/gpu_sidecar.py "$socket_dir/ai.sock"
+```
+
+The SQL tests start their own Echo sidecar. They explicitly skip if `python3` or `pyarrow.ipc` is unavailable.
+
+```bash
+python3 -B -m unittest discover -s crates/ai/python -p test_gpu_sidecar.py -v
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --no-default-features --features runtime --lib -E 'test(llm::ipc::tests)'
+cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session --test arrow_ipc --test media_batch_exec -E 'binary(arrow_ipc) | test(ipc::ipc_)'
+```
+
+### AI limitations
+
+- IPC defaults to one row per request for chat, vision, and text-only embed. Explicitly increasing `batch_size` for these interfaces shares request-level errors across the batch.
+- IPC request `media.uri` is always NULL because `ResolvedMedia` carries no source URI.
+- `mp4_clip` loads the full media before remuxing and accepts self-contained, non-fragmented MP4 with a restricted edit list.
+- `image_grid` caps the canvas at 64 Mi pixels.
+- Coalescing requires route and object path agreement or a proven store alias on the same path. If `Arc::ptr_eq` cannot establish store equivalence the references are resolved individually.
 
 ## Evidence
 

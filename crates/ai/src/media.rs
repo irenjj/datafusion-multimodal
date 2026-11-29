@@ -146,6 +146,15 @@ pub trait MediaResolver: Debug + Send + Sync {
         }
         Ok(output)
     }
+
+    /// Whether a successful bounded read returns exactly the declared byte length.
+    /// Operators use this guarantee to reserve a row's byte budget before
+    /// batching reads. Resolvers without it receive the remaining budget one
+    /// reference at a time.
+    #[doc(hidden)]
+    fn exact_bounded_reads(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "runtime")]
@@ -160,7 +169,7 @@ mod object_store_resolver {
     use futures::TryStreamExt;
     use object_store::path::Path;
     use object_store::{Attribute, GetOptions, GetRange, ObjectStore, ObjectStoreExt};
-    use url::Url;
+    use url::{Position, Url};
 
     use super::*;
     use crate::sanitize::sanitized_detail;
@@ -227,6 +236,49 @@ mod object_store_resolver {
             Ok((store, path))
         }
 
+        async fn resolve_at(
+            media: &MediaRef,
+            range: MediaByteRange,
+            max_bytes: Option<u64>,
+            store: &dyn ObjectStore,
+            path: &Path,
+        ) -> Result<ResolvedMedia> {
+            let meta = store
+                .head(path)
+                .await
+                .map_err(|error| store_error(&error))?;
+            check_etag(media.etag.as_deref(), meta.e_tag.as_deref())?;
+            let range = match range {
+                MediaByteRange::Bounded(range) if range.is_empty() => 0..0,
+                MediaByteRange::Bounded(range) => range,
+                MediaByteRange::Full => 0..meta.size,
+                MediaByteRange::FromOffset(start) => start..meta.size,
+            };
+            if range.start > range.end || range.end > meta.size {
+                return exec_err!(
+                    "media range is outside the object length of {} bytes",
+                    meta.size
+                );
+            }
+            let len = range.end - range.start;
+            if let Some(max) = max_bytes
+                && len > max
+            {
+                return exec_err!("media range of {len} bytes exceeds max_bytes {max}");
+            }
+            if len == 0 {
+                return Ok(ResolvedMedia {
+                    bytes: Bytes::new(),
+                    mime: media.mime.clone(),
+                    etag: meta.e_tag,
+                });
+            }
+            let mut resolved =
+                read_range(store, path, range, meta.e_tag, meta.version).await?;
+            resolved.mime = resolved.mime.or_else(|| media.mime.clone());
+            Ok(resolved)
+        }
+
         async fn resolve_group(
             &self,
             path: &Path,
@@ -241,14 +293,16 @@ mod object_store_resolver {
             while let Some((first, remaining)) = pending.split_first() {
                 let mut span = first.range.clone();
                 let mut count = 1;
+                let mut gap_bytes = 0;
                 for next in remaining {
                     let end = span.end.max(next.range.end);
-                    if next.range.start.saturating_sub(span.end)
-                        > self.max_coalesce_gap_bytes
+                    let gap = next.range.start.saturating_sub(span.end);
+                    if gap > self.max_coalesce_gap_bytes
                         || end - span.start > self.max_coalesce_span_bytes
                     {
                         break;
                     }
+                    gap_bytes += gap;
                     span.end = end;
                     count += 1;
                 }
@@ -264,8 +318,15 @@ mod object_store_resolver {
                         {
                             let start = (request.range.start - span.start) as usize;
                             let end = (request.range.end - span.start) as usize;
+                            // Sparse spans would otherwise keep far more bytes
+                            // alive than the returned media account for.
+                            let bytes = if gap_bytes > (span.end - span.start) / 2 {
+                                Bytes::copy_from_slice(&media.bytes[start..end])
+                            } else {
+                                media.bytes.slice(start..end)
+                            };
                             results[request.index] = Some(ResolvedMedia {
-                                bytes: media.bytes.slice(start..end),
+                                bytes,
                                 mime: media
                                     .mime
                                     .clone()
@@ -290,10 +351,15 @@ mod object_store_resolver {
     struct RangeGroup {
         store: Arc<dyn ObjectStore>,
         ranges: Vec<RangeRequest>,
+        same_store: bool,
     }
 
     #[async_trait]
     impl MediaResolver for ObjectStoreMediaResolver {
+        fn exact_bounded_reads(&self) -> bool {
+            true
+        }
+
         async fn resolve(
             &self,
             media: &MediaRef,
@@ -301,50 +367,18 @@ mod object_store_resolver {
         ) -> Result<ResolvedMedia> {
             let range = media.byte_range()?;
             let uri = parse_uri(media)?;
-            let resolved = |bytes, mime: Option<String>, etag| ResolvedMedia {
-                bytes,
-                mime: mime.or_else(|| media.mime.clone()),
-                etag,
-            };
             if media.byte_len == Some(0) && media.etag.is_none() {
-                return Ok(resolved(Bytes::new(), None, None));
+                return Ok(ResolvedMedia {
+                    bytes: Bytes::new(),
+                    mime: media.mime.clone(),
+                    etag: None,
+                });
             }
             if max_bytes.is_none() && !matches!(range, MediaByteRange::Bounded(_)) {
                 return exec_err!("unbounded media reads require max_bytes");
             }
             let (store, path) = self.location(&uri)?;
-            let meta = store
-                .head(&path)
-                .await
-                .map_err(|error| store_error(&error))?;
-            check_etag(media.etag.as_deref(), meta.e_tag.as_deref())?;
-            if media.byte_len == Some(0) {
-                return Ok(resolved(Bytes::new(), None, meta.e_tag));
-            }
-            let range = match range {
-                MediaByteRange::Full => 0..meta.size,
-                MediaByteRange::FromOffset(start) => start..meta.size,
-                MediaByteRange::Bounded(range) => range,
-            };
-            if range.start > range.end || range.end > meta.size {
-                return exec_err!(
-                    "media range is outside the object length of {} bytes",
-                    meta.size
-                );
-            }
-            let len = range.end - range.start;
-            if let Some(max) = max_bytes
-                && len > max
-            {
-                return exec_err!("media range of {len} bytes exceeds max_bytes {max}");
-            }
-            if len == 0 {
-                return Ok(resolved(Bytes::new(), None, meta.e_tag));
-            }
-            let bytes =
-                read_range(store.as_ref(), &path, range, meta.e_tag, meta.version)
-                    .await?;
-            Ok(resolved(bytes.bytes, bytes.mime, bytes.etag))
+            Self::resolve_at(media, range, max_bytes, store.as_ref(), &path).await
         }
 
         async fn resolve_batch(
@@ -352,7 +386,8 @@ mod object_store_resolver {
             refs: &[MediaRef],
             max_bytes: Option<u64>,
         ) -> Result<Vec<ResolvedMedia>> {
-            let mut groups: HashMap<_, RangeGroup> = HashMap::new();
+            let mut groups = HashMap::<Path, HashMap<String, RangeGroup>>::new();
+            let mut locations = vec![None; refs.len()];
             let limit = max_bytes
                 .unwrap_or(u64::MAX)
                 .min(self.max_coalesce_span_bytes);
@@ -363,27 +398,57 @@ mod object_store_resolver {
                     && let Ok(uri) = parse_uri(media)
                     && let Ok((store, path)) = self.location(&uri)
                 {
-                    // Keep the Arc alive in the group while using its identity as the key.
-                    let store_id = Arc::as_ptr(&store).cast::<()>();
-                    groups
-                        .entry((store_id.addr(), path))
+                    let route = &uri[..Position::BeforePath];
+                    let group = groups
+                        .entry(path.clone())
+                        .or_default()
+                        .entry(route.to_owned())
                         .or_insert_with(|| RangeGroup {
-                            store,
+                            store: Arc::clone(&store),
                             ranges: Vec::new(),
-                        })
-                        .ranges
-                        .push(RangeRequest { index, range });
+                            same_store: true,
+                        });
+                    // Custom registries may route by path or return different
+                    // instances across lookups. Keep each original binding for fallback.
+                    group.same_store &= Arc::ptr_eq(&group.store, &store);
+                    group.ranges.push(RangeRequest { index, range });
+                    locations[index] = Some((store, path));
                 }
             }
             let mut results = vec![None; refs.len()];
-            for ((_, path), group) in groups {
-                self.resolve_group(&path, group, refs, &mut results).await;
+            for (path, routes) in groups {
+                let mut aliases: Vec<RangeGroup> = Vec::new();
+                for group in routes.into_values().filter(|group| group.same_store) {
+                    // Explicit registry aliases can share a GET when their
+                    // lookups prove they use the same store for this path.
+                    if let Some(alias) = aliases
+                        .iter_mut()
+                        .find(|alias| Arc::ptr_eq(&alias.store, &group.store))
+                    {
+                        alias.ranges.extend(group.ranges);
+                    } else {
+                        aliases.push(group);
+                    }
+                }
+                for group in aliases {
+                    self.resolve_group(&path, group, refs, &mut results).await;
+                }
             }
             let mut output = Vec::with_capacity(refs.len());
-            for (media, result) in refs.iter().zip(results) {
-                output.push(match result {
-                    Some(result) => result,
-                    None => self.resolve(media, max_bytes).await?,
+            for ((media, result), location) in refs.iter().zip(results).zip(locations) {
+                output.push(match (result, location) {
+                    (Some(result), _) => result,
+                    (None, Some((store, path))) => {
+                        Self::resolve_at(
+                            media,
+                            media.byte_range()?,
+                            max_bytes,
+                            store.as_ref(),
+                            &path,
+                        )
+                        .await?
+                    }
+                    (None, None) => self.resolve(media, max_bytes).await?,
                 });
             }
             Ok(output)
