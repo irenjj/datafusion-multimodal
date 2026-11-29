@@ -31,7 +31,7 @@ use job::{PlanningOptions, StageJob};
 
 const USAGE: &str = "\
 dist-worker plan --sql SQL --out JOB [--table name=path] [--stage-table name=PATH] [--stage-dlq-table name=PATH] [--row-key COLUMN] [--output-root PATH]
-dist-worker plan-dag --sql SQL --out JOB --output-root PATH [--table name=PATH] [--stage-table name=PATH] [--workers N] [--read-concurrency N] [--max-attempts N] [--buffer-bytes N] [--max-put-bytes N]
+dist-worker plan-dag --sql SQL --out JOB --output-root PATH [--table name=PATH] [--stage-table name=PATH] [--workers N] [--read-concurrency N] [--max-attempts N] [--buffer-bytes N] [--max-put-bytes N] [--max-segment-bytes N]
 dist-worker start-dag --job JOB
 dist-worker run-dag-task --job JOB --stage-id N --task-id N --attempt-id N
 dist-worker commit-dag-task --job JOB [--receipt FILE|-]

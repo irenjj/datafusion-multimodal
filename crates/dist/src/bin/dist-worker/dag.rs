@@ -154,6 +154,10 @@ pub(super) async fn plan_cli(mut args: Arguments) -> Result<()> {
                 .number("--buffer-bytes", Some(defaults.write.buffer_bytes))?,
             max_put_bytes: args
                 .number("--max-put-bytes", Some(defaults.write.max_put_bytes))?,
+            max_segment_bytes: args.number(
+                "--max-segment-bytes",
+                Some(defaults.write.max_segment_bytes),
+            )?,
             ..ShuffleWriteOptions::default()
         },
     };

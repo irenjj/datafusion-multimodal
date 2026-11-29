@@ -8,6 +8,9 @@ mod shuffle;
 #[path = "shuffle_dag/dag.rs"]
 mod dag;
 
+#[path = "shuffle_dag/integration.rs"]
+mod integration;
+
 #[path = "shuffle_dag/store.rs"]
 mod store;
 

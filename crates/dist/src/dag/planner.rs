@@ -91,7 +91,7 @@ pub(super) fn validate_limits(options: DagOptions) -> Result<()> {
     if !(1..=5 * 1024 * 1024 * 1024).contains(&options.write.max_put_bytes) {
         return plan_err!("DAG maximum PUT bytes must be in 1..=5368709120");
     }
-    Ok(())
+    options.write.validate_segment_limit()
 }
 
 struct Planner<'a> {

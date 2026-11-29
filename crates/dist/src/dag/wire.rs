@@ -311,6 +311,9 @@ pub(super) struct Limits {
     pub(super) max_attempts: u32,
     buffer_bytes: usize,
     max_put_bytes: u64,
+    // Omit the default so existing job bytes and fingerprints remain stable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_segment_bytes: Option<u64>,
     compression: IpcCodec,
 }
 
@@ -322,6 +325,9 @@ impl From<DagOptions> for Limits {
             max_attempts: options.max_attempts,
             buffer_bytes: options.write.buffer_bytes,
             max_put_bytes: options.write.max_put_bytes,
+            max_segment_bytes: (options.write.max_segment_bytes
+                != ShuffleWriteOptions::default().max_segment_bytes)
+                .then_some(options.write.max_segment_bytes),
             compression: match options.write.compression {
                 ShuffleCompression::Uncompressed => IpcCodec::Uncompressed,
                 ShuffleCompression::Lz4 => IpcCodec::Lz4,
@@ -333,21 +339,22 @@ impl From<DagOptions> for Limits {
 
 impl From<Limits> for DagOptions {
     fn from(limits: Limits) -> Self {
-        let mut write = ShuffleWriteOptions {
-            buffer_bytes: limits.buffer_bytes,
-            max_put_bytes: limits.max_put_bytes,
-            ..Default::default()
-        };
-        write.compression = match limits.compression {
-            IpcCodec::Uncompressed => ShuffleCompression::Uncompressed,
-            IpcCodec::Lz4 => ShuffleCompression::Lz4,
-            IpcCodec::Zstd => ShuffleCompression::Zstd,
-        };
         Self {
             workers: limits.workers,
             read_concurrency: limits.read_concurrency,
             max_attempts: limits.max_attempts,
-            write,
+            write: ShuffleWriteOptions {
+                buffer_bytes: limits.buffer_bytes,
+                max_put_bytes: limits.max_put_bytes,
+                max_segment_bytes: limits
+                    .max_segment_bytes
+                    .unwrap_or_else(|| ShuffleWriteOptions::default().max_segment_bytes),
+                compression: match limits.compression {
+                    IpcCodec::Uncompressed => ShuffleCompression::Uncompressed,
+                    IpcCodec::Lz4 => ShuffleCompression::Lz4,
+                    IpcCodec::Zstd => ShuffleCompression::Zstd,
+                },
+            },
         }
     }
 }

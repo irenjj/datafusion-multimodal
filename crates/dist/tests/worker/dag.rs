@@ -97,6 +97,11 @@ fn dag_job_is_deterministic_strict_and_replays_in_new_processes() -> Result<()> 
     assert_eq!(fs::read(&replay)?, bytes);
     let document: Value = serde_json::from_slice(&bytes)?;
     assert_eq!(document["schema"], "df-dag-job-v1");
+    assert!(
+        document["dag"]["options"]
+            .get("max_segment_bytes")
+            .is_none()
+    );
     let stages = document["dag"]["stages"].as_array().unwrap();
     assert!(stages.len() >= 3);
     assert_eq!(document["dag"]["root_stage"], stages.len() - 1);

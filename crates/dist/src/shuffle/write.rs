@@ -117,6 +117,17 @@ impl ShuffleWriteOptions {
     fn segment_limit(self) -> u64 {
         self.max_segment_bytes.min(self.max_put_bytes)
     }
+
+    pub(crate) fn validate_segment_limit(self) -> Result<()> {
+        if !(MIN_SEGMENT_BYTES..=MAX_SINGLE_PUT_BYTES).contains(&self.max_segment_bytes)
+            || usize::try_from(self.max_segment_bytes).is_err()
+        {
+            return plan_err!(
+                "Shuffle segment limit must be in {MIN_SEGMENT_BYTES}..={MAX_SINGLE_PUT_BYTES} bytes and fit the target address space"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Writes all buckets of a map attempt to immutable objects in bucket order.
@@ -150,14 +161,7 @@ impl ConsolidatedShuffleSink {
                 "Shuffle single PUT limit must be in 1..={MAX_SINGLE_PUT_BYTES} bytes"
             );
         }
-        if !(MIN_SEGMENT_BYTES..=MAX_SINGLE_PUT_BYTES)
-            .contains(&options.max_segment_bytes)
-            || usize::try_from(options.max_segment_bytes).is_err()
-        {
-            return plan_err!(
-                "Shuffle segment limit must be in {MIN_SEGMENT_BYTES}..={MAX_SINGLE_PUT_BYTES} bytes and fit the target address space"
-            );
-        }
+        options.validate_segment_limit()?;
         // Validate the IPC schema also for splits that never produce a batch.
         StreamWriter::try_new(io::sink(), &schema)?;
         Ok(Self {
