@@ -50,3 +50,12 @@ Update this index in the same PR whenever a test family is added, moved, or chan
 | Distributed DLQ replay                    | Successful rows resubmitted, duplicate or missing keys, schema drift, invalid manifests and racing publication                 | `datafusion-dist` / library, `worker`, Python         | pr      | Mock inference, generated Parquet, injected executors and optional local Ray                                                                   | [Rust and Python replay](VERIFICATION.md#distributed-parquet-worker)                                                    | Snapshot and checksum scans                    |
 | Distributed stage GC                      | Unsafe deletion, corrupted winners, lost replay reservations, unreadable output and broken Lance backfill                      | `datafusion-dist` / library, `worker`, Python         | pr      | In-memory store, Parquet, symlinks and a Lance deletion vector                                                                                 | [Rust and Python replay](VERIFICATION.md#distributed-parquet-worker)                                                    | Checksum and Parquet scans                     |
 | AI DataFrame and SQL assembly             | AI session wiring, typed Struct output, Arrow extension metadata and per-row error diagnostics                                 | `datafusion-ai` / `ai_assembly`                       | pr      | `session` and a [composed fixture](../crates/ai/tests/ai_assembly/mod.rs)                                                                      | `cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features session --test ai_assembly`                  | First core compile                             |
+
+## Shuffle and local DAG
+
+`datafusion-dist` / `shuffle_dag` uses generated Parquet, an in-memory counting store,
+and a filesystem store reopened by a child process. It covers native partition
+membership, conditional writes, range integrity and request bounds, manifest
+publication, physical codec transport, and SQL differential execution. The
+`ai` lane adds inference-count checks after aggregate and broadcast-probe retries.
+See [shuffle and local DAG verification](VERIFICATION.md#shuffle-and-local-dag).

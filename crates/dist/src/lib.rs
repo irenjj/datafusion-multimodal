@@ -7,6 +7,7 @@
 #[cfg(feature = "ai")]
 mod ai;
 mod codec;
+mod dag;
 mod fingerprint;
 mod gc;
 #[cfg(feature = "lake")]
@@ -18,6 +19,7 @@ mod runner;
 #[cfg(feature = "s3")]
 mod s3_create_copy;
 mod scheduler;
+mod shuffle;
 mod sink;
 
 #[cfg(feature = "ai")]
@@ -25,6 +27,10 @@ pub use ai::LlmExecCodec;
 pub use codec::{
     DistExtensionRegistry, DistPhysicalCodec, ExtensionOperatorPolicy,
     NamedPhysicalExtensionCodec,
+};
+pub use dag::{
+    DagFaults, DagOptions, DagRunResult, DagStage, ExecutionDag, LocalDagRunner, StageId,
+    plan_dag,
 };
 pub use gc::{GcReport, gc_stage};
 #[cfg(feature = "lake")]
@@ -46,5 +52,11 @@ pub use s3_create_copy::build_dist_s3_store;
 pub use scheduler::{
     CommitOutcome, LeaseConfig, LeaseError, LeaseToken, LeasedSplitQueue, ManualClock,
     MonotonicClock, MonotonicTime, SplitState, SplitTransition, SystemClock,
+};
+pub use shuffle::{
+    BroadcastReadCodec, BroadcastStageExec, ConsolidatedShuffleSink, ShuffleCompression,
+    ShuffleManifest, ShuffleManifestRef, ShufflePartitionExec, ShufflePartitionRange,
+    ShufflePartitioning, ShuffleReadCodec, ShuffleSplitCheckpoint,
+    ShuffleStageCoordinator, ShuffleStageReader, ShuffleWriteOptions,
 };
 pub use sink::{AttemptArtifact, ParquetSplitSink, SinkOptions, StageManifest};
