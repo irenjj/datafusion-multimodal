@@ -7,6 +7,8 @@ use datafusion::arrow::array::{
 };
 use datafusion::arrow::datatypes::Float32Type;
 use datafusion_lake::index_build::DistanceType;
+use lance::table::format::ManifestBuildConfig;
+use lance_table_runtime::commit::{CommitHooks, write_manifest_file};
 
 use super::backfill_tests::copy_directory;
 use super::*;
@@ -460,16 +462,30 @@ async fn publish_segmented_fixture(dataset: &Path, dir: &Path) -> Result<u64> {
             segments.push(segment);
         }
     }
-    let indexed = CommitBuilder::new(&original)
-        .execute(Transaction::new(
-            original.version_id(),
-            Operation::CreateIndex {
-                new_indices: segments,
-                removed_indices: vec![],
-            },
-            None,
-        ))
-        .await?;
+    // Install the four physical index artifacts into the fixture through
+    // Lance's manifest writer, with the same schema, fragment IDs and row IDs.
+    let store = original.object_store(None).await?;
+    let handler = original.commit_handler();
+    let base = original.versions_dir().parent().unwrap();
+    let mut manifest = original.manifest().clone();
+    manifest.version += 1;
+    manifest.transaction_file = None;
+    manifest.transaction_section = None;
+    write_manifest_file(
+        &store,
+        handler.as_ref(),
+        &base,
+        &mut manifest,
+        Some(segments),
+        &ManifestBuildConfig::default(),
+        original.manifest_location().naming_scheme,
+        None,
+        false,
+        CommitHooks::default(),
+    )
+    .await
+    .map_err(lance::Error::from)?;
+    let indexed = original.checkout_version(manifest.version).await?;
     assert_eq!(indexed.load_index_metadata().await?.len(), 4);
     Ok(indexed.version_id())
 }
