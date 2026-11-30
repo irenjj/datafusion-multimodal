@@ -289,8 +289,10 @@ class RunStageTests(unittest.TestCase):
                         run_sql(sql=sql, output_root="/output", input_dialect=dialect, **kwargs)
                     args = run.call_args.args[0]
                     self.assertIn(f"--sql={sql}", args)
-                    self.assertEqual([arg for arg in args if arg.startswith("--input-dialect=")],
-                                     [] if dialect is None else [f"--input-dialect={dialect}"])
+                    if dialect is None:
+                        self.assertNotIn("--input-dialect", args)
+                    else:
+                        self.assertEqual(args[args.index("--input-dialect") + 1], dialect)
                 run.reset_mock()
                 with self.assertRaisesRegex(ValueError, "input_dialect"):
                     run_sql(sql=sql, output_root="/output", input_dialect="auto", **kwargs)

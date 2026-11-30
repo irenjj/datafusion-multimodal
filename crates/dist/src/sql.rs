@@ -147,7 +147,9 @@ fn parse_compatible_sql(
             Token::SingleQuotedString(value) => Some((value, '\'')),
             Token::DoubleQuotedString(value) => Some((value, '"')),
             Token::Word(word) if word.quote_style == Some('`') => {
-                word.value = word.value.replace("``", "`");
+                // Spark unescapes doubled backticks. StarRocks removes all
+                // backticks from the identifier in its AST builder.
+                word.value = word.value.replace("``", if spark { "`" } else { "" });
                 None
             }
             _ => None,
