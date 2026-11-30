@@ -736,6 +736,14 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features sessio
 - `image_grid` caps the canvas at 64 Mi pixels.
 - Coalescing requires route and object path agreement or a proven store alias on the same path. If `Arc::ptr_eq` cannot establish store equivalence the references are resolved individually.
 
+## Business UDF
+
+Run the Dist all-features gate and the Arrow IPC gate. The local business
+sidecar harness checks pinned code and signatures, typed results and NULLs,
+byte limits, disconnect cancellation and process reuse. Use an actual
+`dist-worker` built with `business-udf,lake` for the SDK and Lance fixture
+replay. See the [business sidecar setup and replay](../crates/ai/python/BUSINESS_UDF.md).
+
 ## Evidence
 
 Start from a clean checkout with Bash, Git, GNU coreutils and `jq` on PATH. Store evidence outside the checkout. Use a separate lane name per command and a fresh output directory for a rerun.

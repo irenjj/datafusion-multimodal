@@ -40,7 +40,7 @@ _AWS_ENV = {
     "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
 }
 _WORKER_ENV = _AWS_ENV | {
-    "DF_DIST_S3_CREATE_COPY_MAX_BYTES",
+    "DF_DIST_S3_CREATE_COPY_MAX_BYTES", "DF_DIST_BUSINESS_UDF_CONFIG",
     "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_CA_CERT_FILE", "OPENAI_CA_CERT_PEM",
     "DF_DIST_LLM_PROVIDERS", "DF_DIST_LLM_PROVIDER", "DF_DIST_LLM_BACKEND",
 }
@@ -138,6 +138,8 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
             )
 
     def retry(attempt, error):
+        if getattr(error, "code", None) == "BUSINESS_UDF_PERMANENT":
+            raise RuntimeError(f"split {attempt.split_id} rejected by the business UDF: {error}") from error
         if attempt.tries >= max_attempts or attempt.attempt_id == 0xFFFFFFFF:
             raise RuntimeError(
                 f"split {attempt.split_id} exhausted attempts at {attempt.attempt_id}: {error}"
@@ -239,7 +241,10 @@ def _redact_worker_error(detail, payload):
 
 def _invoke(executable, args, *, payload, receipt=None, timeout=None, report_failure=False):
     environment = {**os.environ, **payload}
-    if report_failure:
+    if report_failure or (
+        args[0] in ("run-split", "run-dag-task")
+        and "DF_DIST_BUSINESS_UDF_CONFIG" in environment
+    ):
         environment["DF_DIST_REPORT_ATTEMPT_FAILURE"] = "1"
     try:
         result = subprocess.run(

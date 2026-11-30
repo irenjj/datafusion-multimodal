@@ -33,10 +33,11 @@ runtime = [
     "dep:log",
     "dep:object_store",
     "dep:parking_lot",
-    "dep:tokio",
+    "ipc-transport",
     "dep:tokio-util",
     "dep:url",
 ]
+ipc-transport = ["dep:tokio"]
 http = ["runtime", "dep:reqwest", "dep:httpdate"]
 session = ["runtime", "dep:datafusion"]
 

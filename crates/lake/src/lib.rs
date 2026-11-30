@@ -12,6 +12,8 @@ mod filter;
 #[doc(hidden)]
 pub mod index_build;
 mod lance_table;
+#[doc(hidden)]
+pub mod late_read;
 mod media;
 pub mod paimon_storage;
 mod paimon_table;

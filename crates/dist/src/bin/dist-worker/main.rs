@@ -21,6 +21,7 @@ use datafusion_dist::{
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+mod business_udf;
 mod dag;
 mod job;
 mod local;
@@ -81,6 +82,10 @@ impl FailureDetails {
         metrics: Option<SplitMetrics>,
     ) -> Self {
         // OnError::Raise exposes the LLM backend error as an execution message.
+        #[cfg(feature = "business-udf")]
+        if let Some(code) = datafusion_dist::business_udf::worker_error_code(error) {
+            return Self { code, metrics };
+        }
         let code = match error.find_root() {
             DataFusionError::Execution(message)
                 if message.starts_with("llm backend failed: rate limited: ") =>

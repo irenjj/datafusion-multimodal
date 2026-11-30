@@ -264,11 +264,13 @@ impl StageWorker {
             let checkpoint = match self.with_heartbeat(&token).await {
                 Ok(checkpoint) => checkpoint,
                 Err(error) => {
-                    self.queue.report_failure(
-                        &token,
-                        self.retryable,
-                        error.to_string(),
-                    )?;
+                    let retryable = self.retryable;
+                    #[cfg(feature = "business-udf")]
+                    let retryable = retryable
+                        && crate::business_udf::worker_error_code(&error)
+                            != Some("BUSINESS_UDF_PERMANENT");
+                    self.queue
+                        .report_failure(&token, retryable, error.to_string())?;
                     if self.queue.state(token.split_id)? == SplitState::Failed {
                         return exec_err!(
                             "DAG stage {} task {} attempt {} failed: {error}",
