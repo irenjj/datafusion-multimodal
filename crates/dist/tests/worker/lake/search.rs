@@ -187,7 +187,7 @@ fn vector_oracle(metric: DistanceType) -> Vec<(i32, f32)> {
             }
             let distance = match metric {
                 DistanceType::L2 => (x - 1.0).powi(2) + y.powi(2),
-                DistanceType::Cosine => 1.0 - x / (x.powi(2) + y.powi(2)).sqrt(),
+                DistanceType::Cosine => 1.0 - x / x.hypot(y),
                 DistanceType::Dot => 1.0 - x,
                 _ => unreachable!(),
             };
@@ -304,7 +304,7 @@ async fn search_prefilter_is_before_top_k_and_the_dag_reopens_the_pinned_version
         &plan(dir.path(), &latest, &unsupported, 4).output()?,
         "not implemented",
     );
-    let malformed = format!("{}#version=0", latest);
+    let malformed = format!("{latest}#version=0");
     assert_failure(
         &plan(dir.path(), &malformed, &vector, 4).output()?,
         "positive dataset version",
@@ -396,7 +396,7 @@ fn lexical_oracle(prefilter: bool) -> Vec<i32> {
                 .iter()
                 .filter(|row| row.3.split_whitespace().any(|token| token == term))
                 .count() as f64;
-            let inverse_frequency = (1.0 + (count - docs + 0.5) / (docs + 0.5)).ln();
+            let inverse_frequency = ((count - docs + 0.5) / (docs + 0.5)).ln_1p();
             (term, inverse_frequency)
         })
         .collect();
