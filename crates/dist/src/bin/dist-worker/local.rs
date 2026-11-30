@@ -132,6 +132,10 @@ fn retry(
     error: DataFusionError,
 ) -> Result<()> {
     let retryable = !matches!(error, DataFusionError::Plan(_));
+    #[cfg(feature = "business-udf")]
+    let retryable = retryable
+        && datafusion_dist::business_udf::worker_error_code(&error)
+            != Some("BUSINESS_UDF_PERMANENT");
     match queue.report_failure(token, retryable, error.to_string()) {
         Ok(()) | Err(LeaseError::LeaseExpired | LeaseError::StaleAttempt) => {
             if queue.state(token.split_id)? == SplitState::Failed {

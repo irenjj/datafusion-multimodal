@@ -243,6 +243,31 @@ def evaluate(batch):
         self.assertEqual(len(self.sidecar.calls) - previous, 1)
         self.assertFalse(list((self.root / "error-output").rglob("STAGE_MANIFEST.json")))
 
+        previous = len(self.sidecar.calls)
+        await self.cli(
+            "run-local", "--table", f"t={parquet}", "--sql", "SELECT id FROM t WHERE fixture_fail(id)",
+            "--output-root", self.root / "local-error", "--max-attempts", 3,
+            expected="trusted sidecar implementation failed",
+        )
+        self.assertEqual(len(self.sidecar.calls) - previous, 1)
+        self.assertFalse(list((self.root / "local-error").rglob("STAGE_MANIFEST.json")))
+
+    async def test_map_worker_executes_deferred_lance_input(self):
+        path, _, expected = self.write_lance()
+        await self.sidecar([("empty_navigation", FIXTURE, ["binary"], "boolean")], max_rows=3)
+        positions = ", ".join(str(i) for i in range(40) if i % 10 < 4)
+        sql = HISTORY_SQL.replace("is_key_frame = TRUE", f"position IN ({positions})")
+        self.sidecar.drop_next = True
+        sink = self.root / "local-lance"
+        manifest = await self.cli(
+            "run-local", "--lance-table", f"clips={path}", "--sql", sql,
+            "--output-root", sink, "--max-attempts", 3,
+        )
+        self.assertEqual(json.loads(manifest)["output_rows"], len(expected))
+        result = await self.cli("query-stage", "--output-root", sink, "--sql", "SELECT clip_id FROM data")
+        self.assertEqual(sorted(json.loads(line)["clip_id"] for line in result.splitlines()), expected)
+        self.assertEqual(sum(meta["rows"] for meta, _ in self.sidecar.calls[1:]), 15)
+
     async def test_residual_conjunction_filters_before_calls_but_disjunction_retains_rows(self):
         pa = self.pa
         await self.sidecar([("fixture_match", FIXTURE, ["binary"], "boolean")])
