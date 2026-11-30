@@ -80,7 +80,9 @@ impl PaimonReadOnlyTable {
         if table.schema().core_options().is_format_table() {
             return plan_err!("Paimon format tables have no snapshot to pin");
         }
-        let snapshot = resolve_snapshot(&table.snapshot_manager(), snapshot_id).await?;
+        let snapshot =
+            resolve_snapshot(&table.snapshot_manager(), table.location(), snapshot_id)
+                .await?;
         Self::open_snapshot(table, snapshot, options).await
     }
 
@@ -130,7 +132,7 @@ impl PaimonReadOnlyTable {
             None => default_paimon_file_io(&location)?,
         };
         let manager = SnapshotManager::new(file_io.clone(), location.to_string());
-        let snapshot = resolve_snapshot(&manager, snapshot_id).await?;
+        let snapshot = resolve_snapshot(&manager, &location, snapshot_id).await?;
         let table = direct_table(file_io, &location, snapshot.schema_id()).await?;
         Self::open_snapshot(table, snapshot, options).await
     }
@@ -194,7 +196,9 @@ impl PaimonReadOnlyTable {
             .with_row_ranges(ranges)
             .plan()
             .await
-            .map_err(paimon_scan_error)?;
+            .map_err(|error| {
+                paimon_read_error(self.table.location(), "plan ranges", error)
+            })?;
         let (files, planned) =
             split_files(self.table.location(), self.snapshot_id, plan.splits())?;
         let scan = self.local_scan(None, columns, None, None, planned);
@@ -291,7 +295,9 @@ impl TableProvider for PaimonReadOnlyTable {
         let (files, planned) = if limit == Some(0) {
             (vec![], HashSet::new())
         } else {
-            let plan = read.new_scan().plan().await.map_err(paimon_scan_error)?;
+            let plan = read.new_scan().plan().await.map_err(|error| {
+                paimon_read_error(self.table.location(), "plan scan", error)
+            })?;
             split_files(self.table.location(), self.snapshot_id, plan.splits())?
         };
         let scan = self.local_scan(filter_expr, columns, predicate, filter, planned);
@@ -447,7 +453,9 @@ impl PaimonScan {
         let snapshot = SnapshotManager::new(file_io.clone(), spec.table_uri.clone())
             .get_snapshot(spec.snapshot_id)
             .await
-            .map_err(paimon_scan_error)?;
+            .map_err(|error| {
+                paimon_read_error(&spec.table_uri, "reopen snapshot", error)
+            })?;
         if snapshot.id() != spec.snapshot_id || snapshot.schema_id() != spec.schema_id {
             return plan_err!(
                 "Opened Paimon snapshot does not match the pinned snapshot and schema"
@@ -520,14 +528,23 @@ impl PaimonScan {
         // enforce fetch after exact row filtering in that case.
         let native_limit = opened.filter.is_none().then_some(limit).flatten();
         configure_read(&mut builder, &opened.columns, native_limit)?;
-        let read = builder.new_read().map_err(paimon_scan_error)?;
+        let read_error = PaimonReadPhase::new(&self.spec.table_uri, "read split");
+        let read = builder
+            .new_read()
+            .map_err(|error| read_error.report(error))?;
         let splits = Box::pin(read.authorize_splits(&[split]))
             .await
-            .map_err(paimon_scan_error)?;
-        let stream = read.to_arrow(&splits).map_err(paimon_scan_error)?;
-        Ok(Box::pin(stream.map_err(paimon_scan_error).and_then(
-            move |batch| futures::future::ready(opened.project(batch, &schema)),
-        )))
+            .map_err(|error| read_error.report(error))?;
+        let stream = read
+            .to_arrow(&splits)
+            .map_err(|error| read_error.report(error))?;
+        Ok(Box::pin(
+            stream
+                .map_err(move |error| read_error.report(error))
+                .and_then(move |batch| {
+                    futures::future::ready(opened.project(batch, &schema))
+                }),
+        ))
     }
 
     pub(crate) fn row_filter(&self) -> Option<&Arc<dyn PhysicalExpr>> {
@@ -608,13 +625,20 @@ pub(crate) fn default_paimon_file_io(uri: &str) -> Result<FileIO> {
 
 async fn resolve_snapshot(
     manager: &SnapshotManager,
+    location: &str,
     snapshot_id: Option<i64>,
 ) -> Result<Snapshot> {
     let snapshot = match snapshot_id {
         Some(id) => manager.get_snapshot(id).await.map(Some),
         None => manager.get_latest_snapshot().await,
     }
-    .map_err(|e| plan_datafusion_err!("Cannot open Paimon snapshot: {e}"))?
+    .map_err(|error| {
+        if location.starts_with("s3://") {
+            paimon_read_error(location, "open snapshot", error)
+        } else {
+            plan_datafusion_err!("Cannot open Paimon snapshot: {error}")
+        }
+    })?
     .ok_or_else(|| plan_datafusion_err!("Paimon table has no readable snapshot"))?;
     if snapshot.id() <= 0 || snapshot_id.is_some_and(|id| id != snapshot.id()) {
         return plan_err!("Invalid Paimon snapshot identity {}", snapshot.id());
@@ -626,7 +650,7 @@ async fn direct_table(file_io: FileIO, location: &str, schema_id: i64) -> Result
     let schema = SchemaManager::new(file_io.clone(), location.to_owned())
         .schema(schema_id)
         .await
-        .map_err(paimon_scan_error)?;
+        .map_err(|error| paimon_read_error(location, "read schema", error))?;
     if schema.id() != schema_id {
         return plan_err!("Opened Paimon schema does not match the pinned schema");
     }
@@ -656,7 +680,13 @@ async fn pin_table(table: &Table, snapshot: &Snapshot) -> Result<Table> {
     Ok(table
         .copy_with_resolved_snapshot(snapshot)
         .await
-        .map_err(|e| plan_datafusion_err!("Cannot load Paimon snapshot schema: {e}"))?
+        .map_err(|error| {
+            if table.location().starts_with("s3://") {
+                paimon_read_error(table.location(), "pin schema", error)
+            } else {
+                plan_datafusion_err!("Cannot load Paimon snapshot schema: {error}")
+            }
+        })?
         .copy_with_options(HashMap::from([
             ("blob-as-descriptor".into(), "true".into()),
             ("blob-view.resolve.enabled".into(), "false".into()),
@@ -805,6 +835,45 @@ pub(crate) fn paimon_scan_error(error: paimon::Error) -> DataFusionError {
         DataFusionError::NotImplemented(error.to_string())
     } else {
         external(error)
+    }
+}
+
+fn paimon_read_error(
+    uri: &str,
+    action: &'static str,
+    error: paimon::Error,
+) -> DataFusionError {
+    PaimonReadPhase::new(uri, action).report(error)
+}
+
+#[derive(Clone, Copy)]
+struct PaimonReadPhase {
+    s3: bool,
+    action: &'static str,
+}
+
+impl PaimonReadPhase {
+    fn new(uri: &str, action: &'static str) -> Self {
+        Self {
+            s3: uri.starts_with("s3://"),
+            action,
+        }
+    }
+
+    fn report(self, error: paimon::Error) -> DataFusionError {
+        if !self.s3 {
+            return paimon_scan_error(error);
+        }
+        // OpenDAL's error context can carry the response body and request URL.
+        let kind = match error {
+            paimon::Error::IoUnexpected { source, .. } => source.kind().into_static(),
+            paimon::Error::SnapshotNotExist { .. } => "SnapshotNotExist",
+            paimon::Error::ConfigInvalid { .. } => "ConfigInvalid",
+            paimon::Error::DataInvalid { .. } => "DataInvalid",
+            paimon::Error::Unsupported { .. } => "Unsupported",
+            _ => "PaimonError",
+        };
+        DataFusionError::Execution(format!("Paimon S3 {} failed ({kind})", self.action))
     }
 }
 

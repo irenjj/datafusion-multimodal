@@ -20,6 +20,8 @@ class DagSdkTests(unittest.TestCase):
         cases = (
             ({"execution_mode": "task", "pool_size": 2}, "only.*actor"),
             ({"execution_mode": "local", "ray_address": "auto"}, "requires.*Ray"),
+            ({"execution_mode": "local", "scheduling_strategy": "SPREAD"}, "requires.*Ray"),
+            ({"execution_mode": "task", "scheduling_strategy": "invalid"}, "must be SPREAD"),
             ({"execution_mode": "actor", "pool_size": 2, "worker_pool": 3}, "mutually exclusive"),
             ({"max_attempts": 65537}, "65536"),
             ({"cleanup_intermediate_shuffle": "yes"}, "boolean"),
@@ -29,6 +31,20 @@ class DagSdkTests(unittest.TestCase):
                 with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, message):
                     stage_sdk.run_dag(**kwargs, **flags)
             run.assert_not_called()
+
+    def test_spread_flag_and_invalid_stdout_for_the_dag_driver(self):
+        content = b'{"manifest":{"private-content":true}}\xff'
+        with patch("stage_sdk.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, content, b"")
+            with self.assertRaisesRegex(ValueError, "source=driver_stdout") as error:
+                stage_sdk.run_dag(sql="SELECT id FROM t", tables={"t": "/input"},
+                                  output_root="/output", execution_mode="task", scheduling_strategy="SPREAD")
+        self.assertIn("--scheduling-strategy=SPREAD", run.call_args.args[0])
+        self.assertNotIn("--secrets-stdin", run.call_args.args[0])
+        self.assertIn("DAG driver", str(error.exception))
+        self.assertIn(f"bytes={len(content)} byte_offset={len(content) - 1}", str(error.exception))
+        self.assertNotIn("private-content", str(error.exception))
+        run.assert_called_once()
 
 
 class _Clock:

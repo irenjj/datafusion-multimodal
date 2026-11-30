@@ -35,10 +35,13 @@ use datafusion_dist::{DistExtensionRegistry, LlmExecCodec};
 use datafusion_dist::{LanceBackfillJob, LanceIndexKind};
 #[cfg(all(feature = "lake", feature = "ai"))]
 use datafusion_lake::LakeMediaResolver;
+#[cfg(all(feature = "lake", feature = "s3"))]
+use datafusion_lake::paimon_storage::PaimonStorageConfig;
 #[cfg(feature = "lake")]
 use datafusion_lake::{
     LakeObjectStores, LakeTableOptions, LanceReadOnlyTable, PaimonReadOnlyTable,
     backfill::BackfillReceipt, dist::LakeRuntimeConfig,
+    paimon_storage::PaimonStorageConfigs,
 };
 #[cfg(feature = "lake")]
 use lance::dataset::builder::DatasetBuilder;
@@ -248,6 +251,10 @@ impl PlanningOptions {
         let lake = self.lake();
         let ctx = session(lake, dag_workers)?;
         let bindings = self.bindings(&ctx)?;
+        #[cfg(feature = "lake")]
+        let paimon_storage = paimon_storage(bindings.iter().any(|(flag, _, source)| {
+            *flag == "--paimon-table" && source.0.scheme() == "s3"
+        }))?;
         for origin in &*input_stores {
             Location::parse(origin)?.register(&ctx)?;
         }
@@ -268,10 +275,11 @@ impl PlanningOptions {
                 "--lance-table" => lance_bindings.push((name, source)),
                 #[cfg(feature = "lake")]
                 "--paimon-table" => {
-                    let table = PaimonReadOnlyTable::open_path(
+                    let table = PaimonReadOnlyTable::open_path_with_storage(
                         source.0.as_str(),
                         None,
                         &LakeTableOptions::default(),
+                        &paimon_storage,
                     )
                     .await?;
                     ctx.register_table(name, Arc::new(table))?;
@@ -290,7 +298,7 @@ impl PlanningOptions {
         #[cfg(feature = "lake")]
         if lake {
             let stores = lake_object_stores(&ctx, input_stores)?;
-            register_lake_runtime(&ctx, &stores);
+            register_lake_runtime(&ctx, &stores, paimon_storage);
             for (name, source) in lance_bindings {
                 let table = LanceReadOnlyTable::open_with_stores(
                     source.0.as_str(),
@@ -332,13 +340,6 @@ impl PlanningOptions {
                     .resolve(&catalog.default_catalog, &catalog.default_schema);
                 if !names.insert(reference) {
                     return plan_err!("Duplicate table name in {flag}");
-                }
-                if flag == "--paimon-table"
-                    && Url::parse(path).is_ok_and(|url| url.scheme() != "file")
-                {
-                    return plan_err!(
-                        "Paimon table bindings currently require a local path or file:// URI"
-                    );
                 }
                 bindings.push((flag, name, Location::parse(path)?));
             }
@@ -475,9 +476,14 @@ fn lake_object_stores(
 }
 
 #[cfg(feature = "lake")]
-fn register_lake_runtime(ctx: &SessionContext, stores: &LakeObjectStores) {
+fn register_lake_runtime(
+    ctx: &SessionContext,
+    stores: &LakeObjectStores,
+    paimon_storage: PaimonStorageConfigs,
+) {
     LakeRuntimeConfig::default()
         .with_object_stores(stores.clone())
+        .with_paimon_storage(paimon_storage)
         .with_lance_builder(|uri| {
             let source = Location::parse(uri)?;
             if source.0.scheme() != "file" {
@@ -489,6 +495,67 @@ fn register_lake_runtime(ctx: &SessionContext, stores: &LakeObjectStores) {
             Ok(DatasetBuilder::from_uri(source.0.as_str()))
         })
         .register(ctx.state_ref().write().config_mut());
+}
+
+#[cfg(feature = "lake")]
+fn paimon_storage(has_s3_inputs: bool) -> Result<PaimonStorageConfigs> {
+    let mut storage = PaimonStorageConfigs::default();
+    if has_s3_inputs {
+        bind_paimon_s3(&mut storage)?;
+    }
+    Ok(storage)
+}
+
+#[cfg(all(feature = "lake", feature = "s3"))]
+fn bind_paimon_s3(storage: &mut PaimonStorageConfigs) -> Result<()> {
+    let first_set = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| env(name).transpose())
+            .transpose()
+    };
+    // Only the table URI and snapshot are portable. FileIO is assembled from
+    // the local process environment on the planner and on every worker.
+    storage.register(
+        "s3",
+        PaimonStorageConfig {
+            endpoint: first_set(&[
+                "AWS_ENDPOINT_URL_S3",
+                "AWS_ENDPOINT_URL",
+                "AWS_ENDPOINT",
+            ])?,
+            region: first_set(&["AWS_REGION", "AWS_DEFAULT_REGION"])?,
+            // Missing credentials are an error when opening a Paimon table.
+            // Other S3 inputs may use object_store's own provider chain.
+            access_key_id: env("AWS_ACCESS_KEY_ID")?.unwrap_or_default(),
+            secret_access_key: env("AWS_SECRET_ACCESS_KEY")?.unwrap_or_default(),
+            session_token: first_set(&[
+                "AWS_SESSION_TOKEN",
+                "AWS_TOKEN",
+                "AWS_SECURITY_TOKEN",
+            ])?,
+            path_style: !s3_bool("AWS_VIRTUAL_HOSTED_STYLE_REQUEST")?,
+            allow_http: s3_bool("AWS_ALLOW_HTTP")?,
+        },
+    )
+}
+
+#[cfg(all(feature = "lake", not(feature = "s3")))]
+fn bind_paimon_s3(_storage: &mut PaimonStorageConfigs) -> Result<()> {
+    plan_err!("S3 Paimon table bindings require the s3 feature")
+}
+
+#[cfg(all(feature = "lake", feature = "s3"))]
+fn s3_bool(name: &str) -> Result<bool> {
+    match env(name)?
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("1" | "true" | "on" | "yes" | "y") => Ok(true),
+        None | Some("0" | "false" | "off" | "no" | "n") => Ok(false),
+        Some(_) => plan_err!("{name} must be a boolean"),
+    }
 }
 
 fn read_only_sql() -> SQLOptions {
@@ -724,7 +791,11 @@ pub(super) fn worker_context(
     }
     #[cfg(feature = "lake")]
     if lake {
-        register_lake_runtime(&ctx, &lake_object_stores(&ctx, input_stores)?);
+        register_lake_runtime(
+            &ctx,
+            &lake_object_stores(&ctx, input_stores)?,
+            paimon_storage(!input_stores.is_empty())?,
+        );
     }
     Ok(ctx)
 }
@@ -787,7 +858,7 @@ pub(super) fn codecs() -> Result<DistCodecs> {
     Ok(codecs)
 }
 
-#[cfg(feature = "ai")]
+#[cfg(any(feature = "ai", all(feature = "lake", feature = "s3")))]
 fn env(name: &str) -> Result<Option<String>> {
     match std::env::var(name) {
         Ok(value) => Ok(Some(value)),
@@ -948,7 +1019,7 @@ mod s3_tests {
         let input_stores = BTreeSet::from([location.origin().to_owned()]);
         let stores = lake_object_stores(&ctx, &input_stores)?;
         assert!(Arc::ptr_eq(&store, &stores.resolve(&location.0).unwrap()));
-        register_lake_runtime(&ctx, &stores);
+        register_lake_runtime(&ctx, &stores, PaimonStorageConfigs::default());
         let rows = RecordBatch::try_from_iter([(
             "id",
             Arc::new(Int32Array::from(vec![7, 3])) as _,

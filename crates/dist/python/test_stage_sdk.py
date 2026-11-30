@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import stage_sdk
 from stage_sdk import StageResult, replay_dlq, run_stage
@@ -268,12 +268,130 @@ class StageResultTests(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "check AWS settings and permissions") as error:
                 StageResult.from_manifest(f"s3://results/stage/{MANIFEST}")
         self.assertNotIn("credential-value", str(error.exception))
+        client.get_object.assert_called_once()
+        self.assertIn("source=s3_manifest", str(error.exception))
+        self.assertIn("bytes=unknown", str(error.exception))
         with self.assertRaisesRegex(ValueError, "without embedded credentials") as error:
             StageResult.from_manifest("s3://user:credential-value@results/stage/manifest")
         self.assertNotIn("credential-value", str(error.exception))
 
+    def test_s3_complete_invalid_json_reports_location_without_retry_or_body(self):
+        uri = f"s3://results/stage/{MANIFEST}"
+        content = b'{"unexpected":"private-manifest-body"}\ninvalid'
+        body = io.BytesIO(content)
+        client = Mock()
+        client.get_object.return_value = {"Body": body, "ContentLength": len(content)}
+        with patch("stage_sdk._s3_client", return_value=client):
+            with self.assertRaisesRegex(ValueError, "Invalid stage manifest JSON") as error:
+                StageResult.from_manifest(uri)
+        detail = str(error.exception)
+        for field in ("source=s3_manifest", uri, f"bytes={len(content)}", "line=2 column=1"):
+            self.assertIn(field, detail)
+        self.assertNotIn("private-manifest-body", detail)
+        client.get_object.assert_called_once()
+        self.assertTrue(body.closed)
+
+    def test_invalid_dynamic_manifest_keys_do_not_enter_errors(self):
+        doc = manifest()
+        doc["dlq_by_code"] = {"private-manifest-field": "invalid"}
+        client = Mock()
+        client.get_object.return_value = {"Body": io.BytesIO(json.dumps(doc).encode())}
+        with patch("stage_sdk._s3_client", return_value=client):
+            with self.assertRaisesRegex(ValueError, "dlq_by_code") as error:
+                StageResult.from_manifest(f"s3://results/stage/{MANIFEST}")
+        self.assertNotIn("private-manifest-field", str(error.exception))
+        client.get_object.assert_called_once()
+
+    def test_s3_retries_only_typed_get_failures_and_conditions_the_second_body_read(self):
+        try:
+            from botocore.exceptions import ClientError, IncompleteReadError
+        except ImportError:
+            self.skipTest("requires optional botocore")
+        data = json.dumps(manifest()).encode()
+        body = Mock()
+        body.read.side_effect = IncompleteReadError(actual_bytes=17, expected_bytes=len(data))
+        version = '"immutable-object-version"'
+        client = Mock()
+        client.get_object.side_effect = [
+            ClientError({"Error": {"Code": "SlowDown", "Message": "private-service-body"},
+                         "ResponseMetadata": {"HTTPStatusCode": 503}}, "GetObject"),
+            {"Body": body, "ContentLength": len(data), "ETag": version},
+            {"Body": io.BytesIO(data), "ContentLength": len(data)},
+        ]
+        uri = f"s3://results/stage/{MANIFEST}"
+        request = {"Bucket": "results", "Key": f"stage/{MANIFEST}"}
+        with (patch("stage_sdk._s3_client", return_value=client),
+              patch("stage_sdk.time.sleep") as sleep, self.assertLogs("stage_sdk", "DEBUG") as logs):
+            self.assertEqual(StageResult.from_manifest(uri).output_rows, 3)
+        self.assertEqual(client.get_object.call_args_list, [
+            call(**request), call(**request), call(**request, IfMatch=version),
+        ])
+        body.close.assert_called_once()
+        self.assertEqual(sleep.call_args_list, [call(0.1), call(0.2)])
+        text = "\n".join(logs.output)
+        for field in ("source=s3_manifest", uri, "bytes=17", "reason=incomplete_body"):
+            self.assertIn(field, text)
+        self.assertNotIn("private-service-body", text)
+        self.assertNotIn("immutable-object-version", text)
+
+    def test_missing_changed_and_authorization_errors_are_not_retried(self):
+        for code, expected in (
+            ("NoSuchKey", FileNotFoundError), ("PreconditionFailed", OSError),
+            ("SignatureDoesNotMatch", OSError),
+        ):
+            client = Mock()
+            client.get_object.side_effect = S3Error(code)
+            with self.subTest(code=code), patch("stage_sdk._s3_client", return_value=client):
+                with self.assertRaises(expected) as error:
+                    StageResult.from_manifest(f"s3://results/stage/{MANIFEST}")
+            self.assertNotIn("credential-value", str(error.exception))
+            client.get_object.assert_called_once()
+
+    def test_truncated_s3_read_stops_at_retry_limit(self):
+        client = Mock()
+        client.get_object.side_effect = [
+            {"Body": io.BytesIO(b"short"), "ContentLength": 20} for _ in range(3)
+        ]
+        with (patch("stage_sdk._s3_client", return_value=client),
+              patch("stage_sdk.time.sleep") as sleep):
+            with self.assertRaisesRegex(OSError, "bytes=5 expected_bytes=20 reason=length_mismatch attempt=3"):
+                StageResult.from_manifest(f"s3://results/stage/{MANIFEST}")
+        self.assertEqual(client.get_object.call_count, 3)
+        self.assertEqual(sleep.call_count, 2)
+
 
 class RunStageTests(unittest.TestCase):
+    def test_driver_stdout_error_is_byte_accurate_and_does_not_fall_back_or_retry(self):
+        content = '{"label":"私有正文"}\nunexpected worker log'.encode()
+        with (patch("stage_sdk.subprocess.run") as run,
+              patch("stage_sdk._s3_client") as s3):
+            run.return_value = subprocess.CompletedProcess([], 0, content, b"")
+            with self.assertRaisesRegex(ValueError, "Invalid stage manifest JSON") as error:
+                run_stage(sql="SELECT id FROM t", tables={"t": "/input"}, output_root="s3://results/job")
+        detail = str(error.exception)
+        for field in ("source=driver_stdout", "Ray stage driver", f"bytes={len(content)}", "line=2 column=1"):
+            self.assertIn(field, detail)
+        self.assertNotIn("私有正文", detail)
+        self.assertNotIn("unexpected worker log", detail)
+        self.assertNotIn("text", run.call_args.kwargs)
+        run.assert_called_once()
+        s3.assert_not_called()
+
+    def test_paimon_s3_binding_and_spread_reach_driver_arguments(self):
+        with patch("stage_sdk.subprocess.run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, json.dumps(manifest()).encode(), b"")
+            result = run_stage(sql="SELECT id FROM p", output_root="/output",
+                               paimon_tables={"p": "s3://warehouse/table"}, scheduling_strategy="SPREAD")
+            self.assertEqual(result.output_rows, 3)
+            self.assertIn("--paimon-table=p=s3://warehouse/table", run.call_args.args[0])
+            self.assertIn("--scheduling-strategy=SPREAD", run.call_args.args[0])
+        with patch("stage_sdk.subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "credential-free") as error:
+                run_stage(sql="SELECT id FROM p", output_root="/output",
+                          paimon_tables={"p": "s3://user:private-value@warehouse/table"})
+            self.assertNotIn("private-value", str(error.exception))
+            run.assert_not_called()
+
     def test_runs_through_driver_cli_with_temporary_job(self):
         with (tempfile.TemporaryDirectory() as directory,
               patch("stage_sdk.subprocess.run") as invoke):

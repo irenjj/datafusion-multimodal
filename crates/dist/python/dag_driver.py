@@ -127,7 +127,8 @@ def run_dag(stack, args, payload, limiter):
         )
     elif args.execution_mode == "task":
         executor = RayExecutor(worker, args.timeout, args.ray_address,
-                               confirm_stop=True, report_failure=observe)
+                               confirm_stop=True, report_failure=observe,
+                               scheduling_strategy=args.scheduling_strategy)
     else:
         executor = _LocalExecutor(worker, concurrency, args.timeout, report_failure=observe)
         stack.callback(executor.close)

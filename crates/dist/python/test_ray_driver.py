@@ -337,7 +337,7 @@ class RayWorkerTests(unittest.TestCase):
             self.assertEqual(job_path.read_bytes(), job_bytes)
             self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["job.json"])
 
-        ray.init.assert_called_once_with()
+        ray.init.assert_called_once_with(log_to_driver=False)
         stdin.read.assert_called_once_with()
         self.assertEqual(ray.put.call_args_list, [call(payload), call(job_bytes)])
         worker, job_ref, (payload_ref,), split, attempt, timeout = task_submit.call_args.args
@@ -363,12 +363,30 @@ class RayWorkerTests(unittest.TestCase):
             RayExecutor(worker, 1)
             RayExecutor(worker, 1, "ray://cluster:10001")
             self.assertEqual(ray.init.call_args_list, [
-                call(), call(), call(address="ray://cluster:10001"),
+                call(log_to_driver=False), call(log_to_driver=False),
+                call(address="ray://cluster:10001", log_to_driver=False),
             ])
             ray.init.side_effect = RuntimeError("Version mismatch: Python 3.12 vs 3.10")
             with self.assertRaisesRegex(ValueError, "Run the driver on the head"):
                 RayExecutor(worker, 1, "ray://cluster:10001")
             self.assertEqual(ray.put.call_count, 3)
+
+    def test_task_spread_keeps_paimon_aws_settings_at_the_execution_node(self):
+        ray = Mock()
+        worker = WorkerCli("worker", "SELECT id FROM p", (), "job.json", "/output",
+                           paimon_tables=("p=s3://warehouse/items",), payload={
+                               "AWS_ACCESS_KEY_ID": "coordinator-key",
+                               "AWS_SECRET_ACCESS_KEY": "coordinator-secret",
+                               "AWS_SESSION_TOKEN": "coordinator-token",
+                               "AWS_ENDPOINT_URL_S3": "https://coordinator-endpoint",
+                               "AWS_REGION": "us-test-1",
+                               "OPENAI_API_KEY": "inference-key",
+                           })
+        with patch.dict(sys.modules, {"ray": ray}):
+            RayExecutor(worker, 12, scheduling_strategy="SPREAD")
+        ray.put.assert_called_once_with({"OPENAI_API_KEY": "inference-key"})
+        ray.remote.assert_called_once_with(num_cpus=1, max_retries=0, scheduling_strategy="SPREAD")
+        self.assertEqual(worker.payload["AWS_SECRET_ACCESS_KEY"], "coordinator-secret")
 
     def test_secrets_file_format_permissions_and_symlinks(self):
         with tempfile.TemporaryDirectory() as directory:

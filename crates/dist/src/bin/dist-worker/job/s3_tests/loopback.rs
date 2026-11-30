@@ -4,18 +4,123 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
+use std::path::Path;
 use std::time::Duration;
 
+use datafusion::arrow::array::Int32Array;
 use datafusion::common::runtime::SpawnedTask;
 use object_store::{Error as StoreError, ObjectStoreExt};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::{Command, Location, Result, StorePath, Url, lance_s3_roundtrip};
+use super::{
+    Command, Location, PlanningOptions, Result, StageJob, StorePath, Url,
+    lance_s3_roundtrip,
+};
 
 const CHILD_ENDPOINT: &str = "DF_DIST_TEST_S3_LOOPBACK";
 const DATASET: &str = "s3://lance-fixture/source%20data.lance";
 const REJECT_COMMIT: &str = "lance_backfill_reports_a_rejected_conditional_manifest";
+const PAIMON_READ: &str = "paimon_plans_and_replays_pinned_s3_snapshot";
+const PAIMON_TABLE: &str = "s3://paimon-fixture/warehouse/items";
+const PAIMON_REGION: &str = "us-west-2";
+
+#[tokio::test]
+async fn paimon_plans_and_replays_pinned_s3_snapshot() -> Result<()> {
+    let Ok(endpoint) = std::env::var(CHILD_ENDPOINT) else {
+        return run_child(
+            PAIMON_READ,
+            &[
+                ("AWS_ENDPOINT_URL", "http://127.0.0.1:1"),
+                ("AWS_REGION", PAIMON_REGION),
+                ("AWS_SESSION_TOKEN", "fixture-session-token"),
+                ("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "false"),
+            ],
+        )
+        .await;
+    };
+    let planning_options = || PlanningOptions {
+        sql: "SELECT id FROM items".into(),
+        tables: vec![],
+        stage_tables: vec![],
+        stage_dlq_tables: vec![],
+        lance_tables: vec![],
+        paimon_tables: vec![format!("items={PAIMON_TABLE}")],
+        sink: Default::default(),
+        output_root: None,
+    };
+    let planned = StageJob::plan(planning_options()).await?;
+    assert_eq!(planned.splits.len(), 2);
+    let mut wire = Vec::new();
+    crate::write_json(&mut wire, &planned)?;
+    let job: StageJob = crate::read_json(wire.as_slice())?;
+    let portable_bytes = std::iter::once(job.stage().plan_bytes.as_slice())
+        .chain(job.splits.iter().map(|split| split.file_proto.as_slice()));
+    for encoded in portable_bytes {
+        for process_setting in [
+            endpoint.as_str(),
+            PAIMON_REGION,
+            "fixture-key",
+            "fixture-secret",
+            "fixture-session-token",
+        ] {
+            assert!(
+                !encoded
+                    .windows(process_setting.len())
+                    .any(|window| window == process_setting.as_bytes())
+            );
+        }
+    }
+    let store = Location::parse(PAIMON_TABLE)?.store()?;
+    store
+        .put(
+            &StorePath::from("warehouse/items/snapshot/snapshot-2"),
+            std::fs::read(fixture().join("snapshot/snapshot-2"))?.into(),
+        )
+        .await?;
+    store
+        .put(
+            &StorePath::from("warehouse/items/snapshot/LATEST"),
+            "2".into(),
+        )
+        .await?;
+    assert_eq!(StageJob::plan(planning_options()).await?.splits.len(), 3);
+
+    // Decode the transported job in a fresh worker (no planner table handle).
+    let worker = job.worker()?;
+    let mut ids = Vec::new();
+    for split in &job.splits {
+        let result = worker.execute_split(job.stage(), split).await?;
+        for batch in result.batches {
+            let values = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .unwrap();
+            ids.extend_from_slice(values.values());
+        }
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [7, 9, 42, 43]);
+
+    // A fresh worker must reopen the pinned snapshot. It cannot fall back to
+    // LATEST or leak the backend's response body if that snapshot is unreadable.
+    store
+        .put(&StorePath::from("reject-pinned-read"), "1".into())
+        .await?;
+    let message = job
+        .worker()?
+        .execute_split(job.stage(), &job.splits[0])
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        message.contains("Paimon S3 reopen snapshot failed"),
+        "{message}"
+    );
+    assert!(!message.contains("fixture-private-backend-body"));
+    Ok(())
+}
 
 #[tokio::test]
 async fn lance_backfill_uses_conditional_put_by_default() -> Result<()> {
@@ -144,11 +249,18 @@ async fn run_child(test: &str, settings: &[(&str, &str)]) -> Result<()> {
             ("AWS_DISABLE_BULK_DELETE", "true"),
         ])
         .envs(settings.iter().copied());
+    if test == PAIMON_READ {
+        command.env("AWS_ENDPOINT_URL_S3", &endpoint);
+    }
     let serve = async {
-        let mut objects = BTreeMap::new();
+        let mut objects = if test == PAIMON_READ {
+            paimon_objects()?
+        } else {
+            BTreeMap::new()
+        };
         loop {
             let (socket, _) = listener.accept().await?;
-            respond(socket, &endpoint, &mut objects, test == REJECT_COMMIT).await?;
+            respond(socket, &endpoint, &mut objects, test).await?;
         }
     };
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -170,11 +282,43 @@ async fn run_child(test: &str, settings: &[(&str, &str)]) -> Result<()> {
     .expect("loopback S3 test timed out")
 }
 
+fn fixture() -> &'static Path {
+    Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/paimon"
+    ))
+}
+
+fn paimon_objects() -> Result<BTreeMap<String, Vec<u8>>> {
+    let mut objects = BTreeMap::new();
+    let mut directories = vec![fixture().to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            let relative = path.strip_prefix(fixture()).unwrap().to_str().unwrap();
+            if relative != "snapshot/snapshot-2" {
+                let bytes = if relative == "snapshot/LATEST" {
+                    b"1".to_vec()
+                } else {
+                    std::fs::read(&path)?
+                };
+                objects.insert(format!("warehouse/items/{relative}"), bytes);
+            }
+        }
+    }
+    Ok(objects)
+}
+
 async fn respond(
     socket: TcpStream,
     endpoint: &str,
     objects: &mut BTreeMap<String, Vec<u8>>,
-    reject_commit: bool,
+    test: &str,
 ) -> Result<()> {
     let mut request = BufReader::new(socket);
     let mut line = String::new();
@@ -184,7 +328,12 @@ async fn respond(
     let uri =
         Url::parse(&format!("http://fixture{}", request_line.next().unwrap())).unwrap();
     let query: BTreeMap<_, _> = uri.query_pairs().collect();
-    let key = uri.path().strip_prefix("/lance-fixture").unwrap();
+    let bucket_path = if test == PAIMON_READ {
+        "/paimon-fixture"
+    } else {
+        "/lance-fixture"
+    };
+    let key = uri.path().strip_prefix(bucket_path).unwrap();
     let key = StorePath::from_url_path(key)?.to_string();
     let mut headers = BTreeMap::new();
     loop {
@@ -195,6 +344,17 @@ async fn respond(
         }
         let (name, value) = line.split_once(':').unwrap();
         headers.insert(name.to_ascii_lowercase(), value.trim().to_owned());
+    }
+    if test == PAIMON_READ {
+        assert!(
+            headers["authorization"]
+                .contains(&format!("/{PAIMON_REGION}/s3/aws4_request"))
+        );
+        assert!(
+            headers
+                .get("x-amz-security-token")
+                .is_some_and(|token| token == "fixture-session-token")
+        );
     }
     let mut payload = vec![
         0;
@@ -245,6 +405,14 @@ async fn respond(
         "GET" if query.contains_key("versionId") => {
             println!("loopback S3 reply: version-specific GET -> 403 AccessDenied");
             body = b"<Error><Code>AccessDenied</Code></Error>".to_vec();
+            "403 Forbidden"
+        }
+        "GET"
+            if test == PAIMON_READ
+                && key == "warehouse/items/snapshot/snapshot-1"
+                && objects.contains_key("reject-pinned-read") =>
+        {
+            body = b"<Error><Code>AccessDenied</Code><Message>fixture-private-backend-body</Message></Error>".to_vec();
             "403 Forbidden"
         }
         "HEAD" | "GET" => match objects.get(&key) {
@@ -310,7 +478,8 @@ async fn respond(
             if key.contains("/data/backfill-") || key == "published" || commit {
                 assert!(create, "backfill publication requires If-None-Match: *");
             }
-            if (commit && reject_commit) || (create && objects.contains_key(&key)) {
+            if (commit && test == REJECT_COMMIT) || (create && objects.contains_key(&key))
+            {
                 body = b"<Error><Code>PreconditionFailed</Code></Error>".to_vec();
                 "412 Precondition Failed"
             } else {

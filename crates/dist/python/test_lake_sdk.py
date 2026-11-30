@@ -28,7 +28,7 @@ class BackfillDispatchTests(unittest.TestCase):
         executor = ScriptedExecutor([(0, [failure]), (0, [(0, 1)])], failures=[failure, (0, 1)])
         args = SimpleNamespace(worker="dist-worker", backfill_dataset="/source",
                                output_root="/stage", execution_mode="task", ray_address=None,
-                               timeout=60, concurrency=2, max_attempts=2)
+                               timeout=60, concurrency=2, max_attempts=2, scheduling_strategy=None)
         job = {
             "job_fingerprint": "0" * 64,
             "plan": {"plan_fingerprint": "1" * 64},
