@@ -52,7 +52,7 @@ def _input_dialect_args(input_dialect):
         return ()
     if input_dialect not in _INPUT_DIALECTS:
         raise ValueError("input_dialect must be ansi, spark, or starrocks")
-    return (f"--input-dialect={input_dialect}",)
+    return ("--input-dialect", input_dialect)
 
 
 @dataclass(frozen=True)

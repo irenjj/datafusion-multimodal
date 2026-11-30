@@ -697,7 +697,8 @@ and accepts DataFusion array literals such as `[1, 2]`.
 
 The Spark and StarRocks modes accept backtick identifiers and backslash-escaped
 ordinary strings (`'O\'Brien'`). Double quotes delimit ordinary strings in those
-modes. The parser passes literal values and `CAST` expressions to DataFusion's
+modes. Spark unescapes doubled backticks within a name. StarRocks removes those
+backticks. The parser passes literal values and `CAST` expressions to DataFusion's
 planner. Its types and cast execution rules apply. Spark `ARRAY(...)` is
 accepted alongside bracket literals. The Spark mode uses the default Spark
 ordinary string escape rules. Spark raw strings and per-session Spark parser
