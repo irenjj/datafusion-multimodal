@@ -88,7 +88,8 @@ async fn search_candidates(
 ) -> Result<(Vec<Candidate>, Vec<Candidate>)> {
     let vector = scored_rows(vector, DISTANCE, request.k);
     if let Some(text) = &request.text {
-        futures::try_join!(vector, text_search(table, request, fragments, text))
+        let text = Box::pin(text_search(table, request, fragments, text));
+        futures::try_join!(vector, text)
     } else {
         Ok((vector.await?, Vec::new()))
     }

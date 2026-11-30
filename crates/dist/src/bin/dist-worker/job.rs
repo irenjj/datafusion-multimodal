@@ -52,6 +52,8 @@ use url::{ParseError, Position, Url};
 const SCHEMA: &str = "df-stage-job-v1";
 const PROVIDERS_ENV: &str = "DF_DIST_LLM_PROVIDERS";
 
+type TableBinding<'a> = (&'static str, &'a str, Location, Option<u64>);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PlanningOptions {
@@ -318,10 +320,7 @@ impl PlanningOptions {
             .await
     }
 
-    fn bindings(
-        &self,
-        ctx: &SessionContext,
-    ) -> Result<Vec<(&'static str, &str, Location, Option<u64>)>> {
+    fn bindings(&self, ctx: &SessionContext) -> Result<Vec<TableBinding<'_>>> {
         let config = ctx.state();
         let catalog = &config.config_options().catalog;
         let groups = [

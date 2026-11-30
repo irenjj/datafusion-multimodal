@@ -593,6 +593,7 @@ pub(super) mod filter_wire {
 
     use crate::dist::filter::ScanFilter;
 
+    #[expect(clippy::ref_option, reason = "Serde passes a reference to the field")]
     pub(in crate::search) fn serialize<S: Serializer>(
         expr: &Option<Expr>,
         serializer: S,
