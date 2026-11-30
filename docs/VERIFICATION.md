@@ -790,7 +790,12 @@ set is revalidated.
   "candidate_row_count": 3,
   "max_metadata_rows": 10000,
   "queries": [
-    {"vector":[1, 0, 0], "top_k":10, "camera_types":[1], "max_distance":0.5}
+    {
+      "vector": [1, 0, 0],
+      "top_k": 10,
+      "camera_types": [1],
+      "max_distance": 0.5
+    }
   ]
 }
 ```
@@ -823,7 +828,6 @@ from the indexed retrieval table functions.
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist \
   --features lake,s3 --test worker -E 'test(semantic::)'
 ```
-
 
 ## Shuffle and local DAG
 
