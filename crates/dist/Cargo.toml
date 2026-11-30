@@ -44,12 +44,13 @@ prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["fs", "rt-multi-thread", "time"] }
 url = { workspace = true }
 uuid = { workspace = true, optional = true, features = ["v4"] }
 
 [dev-dependencies]
+async-trait = { workspace = true }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 rand = { workspace = true }
-tempfile = { workspace = true }
 test-utils = { workspace = true }

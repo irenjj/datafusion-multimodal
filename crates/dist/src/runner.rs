@@ -18,6 +18,7 @@ use crate::plan::{
     decode_stage_template_with_codecs,
 };
 use crate::scheduler::{LeaseToken, LeasedSplitQueue};
+use crate::{AttemptArtifact, ParquetSplitSink};
 
 /// A local worker with its own session and runtime by default.
 pub struct LocalWorker {
@@ -90,6 +91,39 @@ impl LocalWorker {
 }
 
 impl PreparedStage {
+    /// Execute one split and write its Parquet attempt without retaining its output.
+    ///
+    /// # Public Only for Internal Use:
+    ///
+    /// See the [API policy](https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis).
+    #[doc(hidden)]
+    pub async fn execute_split_to_parquet(
+        &self,
+        split: &Split,
+        sink: &ParquetSplitSink,
+        failure_metrics: &mut Option<SplitMetrics>,
+    ) -> Result<(AttemptArtifact, SplitMetrics)> {
+        let plan = bind_split_to_template(self, split)?;
+        let stream = plan.execute(0, Arc::clone(&self.task_ctx))?;
+        let mut output_rows = 0_usize;
+        let result = sink
+            .write_attempt_stream(split, stream, |batch| {
+                output_rows =
+                    output_rows.checked_add(batch.num_rows()).ok_or_else(|| {
+                        exec_datafusion_err!("Split output row count overflow")
+                    })?;
+                Ok(())
+            })
+            .await;
+        match result {
+            Ok(artifact) => Ok((artifact, split_metrics(plan.as_ref(), output_rows)?)),
+            Err(error) => {
+                *failure_metrics = split_metrics(plan.as_ref(), output_rows).ok();
+                Err(error)
+            }
+        }
+    }
+
     /// Drain the whole single-partition stream before reporting this attempt.
     pub async fn execute_split(&self, split: &Split) -> Result<SplitOutput> {
         let plan = bind_split_to_template(self, split)?;
@@ -154,11 +188,10 @@ impl PreparedStage {
                 return Err(error);
             }
         };
-        let mut metrics = SplitMetrics {
-            output_rows: batches.iter().map(|batch| batch.num_rows()).sum(),
-            ..Default::default()
-        };
-        collect_metrics(plan.as_ref(), &mut metrics)?;
+        let metrics = split_metrics(
+            plan.as_ref(),
+            batches.iter().map(|batch| batch.num_rows()).sum(),
+        )?;
         Ok(SplitOutput {
             split_id: split.split_id,
             attempt_id: split.attempt_id,
@@ -166,6 +199,15 @@ impl PreparedStage {
             metrics,
         })
     }
+}
+
+fn split_metrics(plan: &dyn ExecutionPlan, output_rows: usize) -> Result<SplitMetrics> {
+    let mut metrics = SplitMetrics {
+        output_rows,
+        ..Default::default()
+    };
+    collect_metrics(plan, &mut metrics)?;
+    Ok(metrics)
 }
 
 fn collect_metrics(plan: &dyn ExecutionPlan, output: &mut SplitMetrics) -> Result<()> {

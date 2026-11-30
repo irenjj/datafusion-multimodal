@@ -6,21 +6,19 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{
     Result, exec_datafusion_err, exec_err, plan_datafusion_err, plan_err,
 };
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::LexOrdering;
-use datafusion::physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, Partitioning,
-    stream::RecordBatchStreamAdapter,
-};
+use datafusion::physical_plan::{ExecutionPlan, ExecutionPlanProperties, Partitioning};
 use datafusion_proto::physical_plan::{
     DefaultPhysicalExtensionCodec, PhysicalPlanDecodeContext,
     PhysicalProtoConverterExtension,
 };
 use datafusion_proto::protobuf::PhysicalPlanNode;
-use futures::{TryStreamExt, stream};
+use futures::TryStreamExt;
 use object_store::{ObjectStore, ObjectStoreExt, path::Path};
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
@@ -288,39 +286,41 @@ impl DagExecutor {
         plan: &Arc<dyn ExecutionPlan>,
     ) -> Result<DagTaskReceipt> {
         let mut stream = plan.execute(task.task_id, Arc::clone(&self.ctx))?;
-        let mut output_rows = 0;
-        let mut parquet = None;
-        if let Some(sink) = &stage.parquet {
-            let batches: Vec<_> = stream.try_collect().await?;
-            output_rows = batches.iter().map(|batch| batch.num_rows()).sum();
-            parquet = Some(sink.write_attempt(split, &batches).await?);
-            // DLQ routing unwraps envelopes and removes failed rows. Downstream
-            // SQL reads the original batches, including any envelopes it uses.
-            stream = Box::pin(RecordBatchStreamAdapter::new(
-                Arc::clone(&stage.schema),
-                stream::iter(batches.into_iter().map(Ok)),
-            ));
-        }
-        let mut shuffle = None;
-        if let Some(sink) = &stage.shuffle {
-            let checkpoint = sink
-                .write_partition(
+        let mut shuffle = stage
+            .shuffle
+            .as_ref()
+            .map(|sink| {
+                sink.begin_partition(
                     split.split_id,
                     split.attempt_id,
                     task.task_id,
                     stage.wire.task_count,
-                    stream,
+                    &stream.schema(),
                 )
-                .await?;
-            output_rows = checkpoint
-                .partitions
-                .iter()
-                .try_fold(0_usize, |sum, range| {
-                    sum.checked_add(usize::try_from(range.rows).ok()?)
-                })
+            })
+            .transpose()?;
+        let mut output_rows = 0_usize;
+        let mut observe = |batch: &RecordBatch| {
+            output_rows = output_rows
+                .checked_add(batch.num_rows())
                 .ok_or_else(|| exec_datafusion_err!("DAG output row count overflow"))?;
-            shuffle = Some(checkpoint);
-        }
+            if let Some(writer) = &mut shuffle {
+                writer.push(batch)?;
+            }
+            Ok(())
+        };
+        let parquet = if let Some(sink) = &stage.parquet {
+            Some(sink.write_attempt_stream(split, stream, observe).await?)
+        } else {
+            while let Some(batch) = stream.try_next().await? {
+                observe(&batch)?;
+            }
+            None
+        };
+        let shuffle = match shuffle {
+            Some(writer) => Some(writer.finish().await?),
+            None => None,
+        };
         Ok(DagTaskReceipt {
             job_fingerprint: self.fingerprint.clone(),
             stage_id: task.stage_id,

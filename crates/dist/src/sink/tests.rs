@@ -10,6 +10,8 @@ use tempfile::{TempDir, tempdir};
 
 use super::*;
 
+mod streaming;
+
 struct Fixture {
     _dir: TempDir,
     store: Arc<dyn ObjectStore>,
@@ -640,6 +642,115 @@ mod ai {
                 ("TIMEOUT".to_owned(), 2),
             ])
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dlq_wide_input_matches_small_batches_and_preserves_equal_key_order()
+    -> Result<()> {
+        const ROWS: usize = 4096;
+        const KEYS: usize = 64;
+        let label = AiErrorType::new(DataType::Utf8).field("label", true)?;
+        let DataType::Struct(fields) = label.data_type() else {
+            unreachable!()
+        };
+        let fields = fields.clone();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            label,
+        ]));
+        let fixture = Fixture::new(
+            schema.clone(),
+            &SinkOptions {
+                row_key: Some("id".into()),
+            },
+        )?;
+        let split = fixture.split(0, 0);
+        // This first input batch exceeds the sort pool's input reservation when
+        // the error texts are sent directly to SortExec.
+        let padding = "x".repeat(8 * 1024);
+        let keys = Int64Array::from_iter_values(
+            (0..ROWS).map(|row| (KEYS - 1 - row % KEYS) as i64),
+        );
+        let messages = StringArray::from_iter_values(
+            (0..ROWS).map(|row| format!("{row:05}{padding}")),
+        );
+        let label = StructArray::new(
+            fields,
+            vec![
+                Arc::new(StringArray::new_null(ROWS)),
+                Arc::new(StringArray::from(vec!["FIXTURE"; ROWS])),
+                Arc::new(messages),
+                Arc::new(BooleanArray::from(vec![false; ROWS])),
+            ],
+            None,
+        );
+        let batch = RecordBatch::try_new(schema, vec![Arc::new(keys), Arc::new(label)])?;
+        let artifact = fixture
+            .sink
+            .write_attempt(&split, std::slice::from_ref(&batch))
+            .await?;
+        let small = futures::stream::iter(
+            (0..ROWS)
+                .step_by(128)
+                .map(|first| Ok(batch.slice(first, 128))),
+        );
+        assert_eq!(
+            fixture
+                .sink
+                .write_attempt_stream(&split, small, |_| Ok(()))
+                .await?,
+            artifact
+        );
+        assert_eq!(artifact.files.output_rows, 0);
+        assert_eq!(artifact.files.dlq_rows, ROWS as u64);
+        assert_eq!(artifact.files.dlq_by_code["FIXTURE"], ROWS as u64);
+        let data = fixture
+            .store
+            .get(&fixture.object(&artifact.files.data_rel_path))
+            .await?;
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(data.bytes().await?)?;
+        assert_eq!(metadata.metadata().file_metadata().num_rows(), 0);
+        assert!(
+            metadata
+                .metadata()
+                .file_metadata()
+                .key_value_metadata()
+                .unwrap()
+                .iter()
+                .any(|kv| {
+                    kv.key == DLQ_HASH_METADATA && kv.value == artifact.files.dlq_sha256
+                })
+        );
+
+        let path = fixture.object(artifact.files.dlq_rel_path.as_deref().unwrap());
+        let object = fixture.store.get(&path).await?;
+        let object_store::GetResultPayload::File(file, _) = object.payload else {
+            panic!("expected a local DLQ file");
+        };
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
+        let mut expected = (0..KEYS).flat_map(|key| {
+            (0..ROWS / KEYS).map(move |group| (key as i64, group * KEYS + KEYS - 1 - key))
+        });
+        for batch in reader {
+            let batch = batch?;
+            let keys = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap();
+            let messages = batch
+                .column(3)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            for (key, message) in keys.values().iter().zip(messages.iter()) {
+                let seq = message.unwrap()[..5].parse::<usize>().unwrap();
+                assert_eq!(Some((*key, seq)), expected.next());
+            }
+        }
+        assert_eq!(expected.next(), None);
+        fixture.sink.commit_split(&split, artifact).await?;
         Ok(())
     }
 

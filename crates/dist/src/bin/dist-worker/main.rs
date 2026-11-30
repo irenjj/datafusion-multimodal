@@ -107,19 +107,10 @@ async fn run_attempt(
     split: &Split,
     failure_metrics: &mut Option<SplitMetrics>,
 ) -> Result<AttemptReceipt> {
-    let output = stage
-        .execute_split_with_failure_metrics(split, failure_metrics)
+    let (artifact, metrics) = stage
+        .execute_split_to_parquet(split, sink, failure_metrics)
         .await?;
-    match sink.write_attempt(split, &output.batches).await {
-        Ok(artifact) => Ok(AttemptReceipt {
-            artifact,
-            metrics: output.metrics,
-        }),
-        Err(error) => {
-            *failure_metrics = Some(output.metrics);
-            Err(error)
-        }
-    }
+    Ok(AttemptReceipt { artifact, metrics })
 }
 
 fn main() -> ExitCode {

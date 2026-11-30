@@ -27,6 +27,7 @@ use crate::fingerprint::{plan_fingerprint, split_fingerprint};
 use crate::{ProviderUsage, Split, SplitMetrics, StagePlan};
 
 mod routing;
+mod stream;
 #[cfg(test)]
 mod tests;
 
@@ -217,66 +218,20 @@ impl ParquetSplitSink {
 
     /// Write attempt-scoped Parquet files and return a receipt for publication.
     ///
-    /// Rewriting an attempt is allowed only when its existing bytes match.
+    /// A complete attempt can be replayed if its bytes match. An interrupted
+    /// multipart completion can leave an invalid Parquet placeholder. Retry that
+    /// split with a new attempt ID so a delayed completion owns only its old key.
     pub async fn write_attempt(
         &self,
         split: &Split,
         batches: &[RecordBatch],
     ) -> Result<AttemptArtifact> {
-        self.validate_split(split)?;
-        if batches
-            .iter()
-            .any(|batch| batch.schema_ref() != &self.input_schema)
-        {
-            return plan_err!("Attempt output schema differs from its stage");
-        }
-        let routed = self.routing.route(batches)?;
-        let dlq = routed
-            .dlq
-            .as_ref()
-            .map(|batch| {
-                encode_parquet(&batch.schema(), std::slice::from_ref(batch), None)
-            })
-            .transpose()?;
-        let dlq_sha256 = dlq.as_ref().map(|bytes| checksum(bytes));
-        // Bind the two files before a writer can claim this attempt directory.
-        let data = encode_parquet(
-            self.routing.data_schema(),
-            &routed.data,
-            dlq_sha256.as_deref(),
-        )?;
-        let data_rel_path = attempt_path(split.split_id, split.attempt_id, DATA_FILE);
-        let data_sha256 = checksum(&data);
-        let data_bytes = data.len() as u64;
-        self.write_immutable(&self.stage_path(&data_rel_path), data, &data_sha256)
-            .await?;
-        let dlq_rel_path = if let (Some(bytes), Some(sha256)) = (dlq, &dlq_sha256) {
-            let path = attempt_path(split.split_id, split.attempt_id, DLQ_FILE);
-            self.write_immutable(&self.stage_path(&path), bytes, sha256)
-                .await?;
-            Some(path)
-        } else {
-            None
-        };
-        Ok(AttemptArtifact {
-            split_id: split.split_id,
-            attempt_id: split.attempt_id,
-            plan_fingerprint: self.plan_fingerprint.clone(),
-            split_fingerprint: split.fingerprint.clone(),
-            files: ArtifactFiles {
-                data_rel_path,
-                data_sha256,
-                data_bytes,
-                output_rows: count_rows(&routed.data),
-                dlq_rel_path,
-                dlq_sha256,
-                dlq_rows: routed
-                    .dlq
-                    .as_ref()
-                    .map_or(0, |batch| batch.num_rows() as u64),
-                dlq_by_code: routed.dlq_by_code,
-            },
-        })
+        self.write_attempt_stream(
+            split,
+            futures::stream::iter(batches.iter().cloned().map(Ok)),
+            |_| Ok(()),
+        )
+        .await
     }
 
     /// Publish a verified attempt. The first durable writer wins.
@@ -490,15 +445,6 @@ impl ParquetSplitSink {
             verify_sha256(self.store.as_ref(), &self.stage_path(path), sha256).await?;
         }
         Ok(())
-    }
-
-    async fn write_immutable(
-        &self,
-        path: &Path,
-        bytes: Vec<u8>,
-        sha256: &str,
-    ) -> Result<()> {
-        write_immutable(self.store.as_ref(), path, bytes, sha256).await
     }
 
     async fn read_json<T: DeserializeOwned>(&self, path: &Path) -> Result<Option<T>> {
@@ -726,10 +672,6 @@ fn add_rows(total: &mut u64, rows: u64) -> Result<()> {
         .checked_add(rows)
         .ok_or_else(|| exec_datafusion_err!("Checkpoint row count overflow"))?;
     Ok(())
-}
-
-fn count_rows(batches: &[RecordBatch]) -> u64 {
-    batches.iter().map(|batch| batch.num_rows() as u64).sum()
 }
 
 pub(crate) fn checksum(bytes: &[u8]) -> String {

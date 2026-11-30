@@ -196,19 +196,40 @@ impl ConsolidatedShuffleSink {
         input_partitions: usize,
         mut input: SendableRecordBatchStream,
     ) -> Result<ShuffleSplitCheckpoint> {
+        let mut writer = self.begin_partition(
+            split_id,
+            attempt_id,
+            input_partition,
+            input_partitions,
+            &input.schema(),
+        )?;
+        while let Some(batch) = input.try_next().await? {
+            writer.push(&batch)?;
+        }
+        writer.finish().await
+    }
+
+    pub(crate) fn begin_partition(
+        &self,
+        split_id: u64,
+        attempt_id: u32,
+        input_partition: usize,
+        input_partitions: usize,
+        schema: &SchemaRef,
+    ) -> Result<ShufflePartitionWriter<'_>> {
         if attempt_id > u32::from(u16::MAX) {
             return exec_err!(
                 "Shuffle attempt {attempt_id} exceeds the four-digit path limit"
             );
         }
-        if input_partition >= input_partitions || input.schema() != self.schema {
+        if input_partition >= input_partitions || schema != &self.schema {
             return exec_err!(
                 "Shuffle input partition or stream schema does not match the sink"
             );
         }
 
         let count = self.partitioning.partition_count();
-        let mut partitioner = match &self.partitioning {
+        let partitioner = match &self.partitioning {
             Partitioning::UnknownPartitioning(1) => None,
             partitioning => Some(BatchPartitioner::try_new(
                 partitioning.clone(),
@@ -217,21 +238,13 @@ impl ConsolidatedShuffleSink {
                 input_partitions,
             )?),
         };
-        let mut buffers =
-            Buckets::new(count, &self.schema, &self.ipc_options, self.options);
-        while let Some(batch) = input.try_next().await? {
-            if batch.schema() != self.schema {
-                return exec_err!("Shuffle batch schema does not match the sink");
-            }
-            // Pass empty batches to the round-robin partitioner so they advance its cursor.
-            match &mut partitioner {
-                Some(partitioner) => partitioner
-                    .partition(batch, |index, bucket| buffers.push(index, &bucket))?,
-                None => buffers.push(0, &batch)?,
-            }
-        }
-
-        buffers.finish(self, split_id, attempt_id).await
+        Ok(ShufflePartitionWriter {
+            sink: self,
+            split_id,
+            attempt_id,
+            partitioner,
+            buffers: Buckets::new(count, &self.schema, &self.ipc_options, self.options),
+        })
     }
 
     async fn write_segment(
@@ -251,6 +264,35 @@ impl ConsolidatedShuffleSink {
             len,
             sha256,
         })
+    }
+}
+
+pub(crate) struct ShufflePartitionWriter<'a> {
+    sink: &'a ConsolidatedShuffleSink,
+    split_id: u64,
+    attempt_id: u32,
+    partitioner: Option<BatchPartitioner>,
+    buffers: Buckets<'a>,
+}
+
+impl ShufflePartitionWriter<'_> {
+    pub(crate) fn push(&mut self, batch: &RecordBatch) -> Result<()> {
+        if batch.schema_ref() != &self.sink.schema {
+            return exec_err!("Shuffle batch schema does not match the sink");
+        }
+        // Pass empty batches to the round-robin partitioner so they advance its cursor.
+        match &mut self.partitioner {
+            Some(partitioner) => partitioner.partition(batch.clone(), |index, bucket| {
+                self.buffers.push(index, &bucket)
+            }),
+            None => self.buffers.push(0, batch),
+        }
+    }
+
+    pub(crate) async fn finish(self) -> Result<ShuffleSplitCheckpoint> {
+        self.buffers
+            .finish(self.sink, self.split_id, self.attempt_id)
+            .await
     }
 }
 
