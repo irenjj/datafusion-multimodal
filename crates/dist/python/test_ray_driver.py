@@ -86,6 +86,29 @@ def run(worker, executor, **kwargs):
 
 
 class DriverTests(unittest.TestCase):
+    def test_cli_reserves_stdout_for_the_result_even_with_native_writes(self):
+        script = """
+import json
+import os
+import ray_driver
+
+def run(output):
+    os.write(1, b'native startup message\\n')
+    print('python diagnostic')
+    print(json.dumps({'output_rows': 3}), file=output)
+
+ray_driver.main = run
+ray_driver._cli_main()
+os.write(1, b'native shutdown message\\n')
+"""
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", script], cwd=Path(__file__).resolve().parent,
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(result.stdout), {"output_rows": 3})
+        for diagnostic in ("native startup message", "python diagnostic", "native shutdown message"):
+            self.assertIn(diagnostic, result.stderr)
+
     def test_empty_and_duplicate_pending_inventory(self):
         executor = Mock()
         self.assertEqual(drive(FakeWorker([]), executor), [])

@@ -821,7 +821,7 @@ def _run_backfill(stack, args, payload):
                  max_attempts=args.max_attempts, receipt_matches=worker.receipt_matches)
 
 
-def main():
+def main(output=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--worker", default="dist-worker", help="Local executable or s3://bucket/key",
@@ -927,8 +927,17 @@ def main():
             parser.error(_redact(str(error), {**_inherited_payload(), **payload}))
         except (OSError, RuntimeError, ImportError) as error:
             parser.exit(1, f"{_redact(str(error), {**_inherited_payload(), **payload})}\n")
-    print(json.dumps(result))
+    print(json.dumps(result), file=output)
+
+
+def _cli_main():
+    # Ray and native dependencies can write directly to fd 1 even with
+    # log_to_driver disabled. Keep the result pipe dedicated to the protocol.
+    stdout = sys.stdout.fileno()
+    with os.fdopen(os.dup(stdout), "w", encoding="utf-8") as result:
+        os.dup2(sys.stderr.fileno(), stdout)
+        main(output=result)
 
 
 if __name__ == "__main__":
-    main()
+    _cli_main()
