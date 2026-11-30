@@ -67,7 +67,7 @@ fn expect_failure(command: &mut Command, diagnostic: &str) -> Result<()> {
     Ok(())
 }
 
-fn execute_job(job: &Path, spec: &Value) -> Result<Value> {
+pub(super) fn execute_job(job: &Path, spec: &Value) -> Result<Value> {
     successful(command("start-dag", job).output()?);
     let mut published = Value::Null;
     for stage in spec["dag"]["stages"].as_array().unwrap() {
