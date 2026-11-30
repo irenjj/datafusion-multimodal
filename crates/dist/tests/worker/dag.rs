@@ -287,3 +287,57 @@ fn dag_lake_rebuilds_pinned_sources_across_worker_processes() -> Result<()> {
     )?;
     Ok(())
 }
+
+#[cfg(feature = "lake")]
+#[test]
+fn dag_lake_residuals_preserve_projection_and_limit() -> Result<()> {
+    let dir = tempdir()?;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let cases: [(&str, &str, &[i32]); 4] = [
+        (
+            "lance",
+            "SELECT id FROM t WHERE id > 7 AND caption LIKE 'clay%' LIMIT 1",
+            &[88],
+        ),
+        (
+            "lance",
+            "SELECT id FROM t WHERE id > 7 AND (caption LIKE '%dust%' OR id = 9)
+             ORDER BY id LIMIT 2",
+            &[9, 16],
+        ),
+        (
+            "paimon",
+            "SELECT id FROM t WHERE id > 7 AND part LIKE 'c%' LIMIT 1",
+            &[99],
+        ),
+        (
+            "paimon",
+            "SELECT id FROM t WHERE id > 7 AND (NOT (part LIKE 'a%' OR id = 43) OR id = 9)
+             ORDER BY id LIMIT 2",
+            &[9, 42],
+        ),
+    ];
+    for (case, (source, sql, expected)) in cases.into_iter().enumerate() {
+        let root = dir.path().join(format!("out-{case}"));
+        let job = dir.path().join(format!("job-{case}.json"));
+        successful(
+            worker()
+                .args(["plan-dag", "--sql", sql, &format!("--{source}-table")])
+                .arg(format!("t={}", fixtures.join(source).display()))
+                .arg("--output-root")
+                .arg(&root)
+                .arg("--out")
+                .arg(&job)
+                .output()?,
+        );
+        let spec: Value = serde_json::from_slice(&fs::read(&job)?)?;
+        assert_eq!(spec["lake"], true);
+        assert!(spec["dag"]["stages"][0]["task_count"].as_u64().unwrap() > 1);
+        let published = execute_job(&job, &spec)?;
+        assert_eq!(published["manifest"]["output_rows"], expected.len());
+        let rows = super::query_stage(&root, "SELECT * FROM data ORDER BY id")?;
+        let expected: Vec<_> = expected.iter().map(|id| json!({"id":id})).collect();
+        assert_eq!(rows, expected, "{sql}");
+    }
+    Ok(())
+}

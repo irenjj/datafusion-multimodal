@@ -295,10 +295,7 @@ impl TableProvider for LanceReadOnlyTable {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         filters
             .iter()
-            .map(|expr| {
-                filter::normalize(expr, &self.schema)?;
-                Ok(TableProviderFilterPushDown::Exact)
-            })
+            .map(|expr| filter::pushdown(filter::normalize_scan(expr, &self.schema)))
             .collect()
     }
 
@@ -311,7 +308,7 @@ impl TableProvider for LanceReadOnlyTable {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let filters = filters
             .iter()
-            .map(|expr| filter::normalize(expr, &self.schema))
+            .map(|expr| filter::normalize_scan(expr, &self.schema))
             .collect::<Result<Vec<_>>>()?;
         let scan = self.local_scan(conjunction(filters));
         let files = if limit == Some(0) {

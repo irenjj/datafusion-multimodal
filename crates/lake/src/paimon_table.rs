@@ -166,7 +166,11 @@ impl PaimonReadOnlyTable {
     /// Returns [`DataFusionError::NotImplemented`] for unsupported predicates.
     #[doc(hidden)]
     pub fn validate_prefilter(&self, filters: &[Expr]) -> Result<()> {
-        self.translate(filters.iter()).map(|_| ())
+        let builder = PredicateBuilder::new(self.table.schema().fields());
+        for expr in filters {
+            filter::paimon(&filter::normalize(expr, &self.schema)?, &builder, false)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn table(&self) -> &Table {
@@ -228,19 +232,14 @@ impl PaimonReadOnlyTable {
         }
     }
 
-    fn translate<'a>(
+    fn translate_scan_filter(
         &self,
-        filters: impl IntoIterator<Item = &'a Expr>,
-    ) -> Result<Vec<(Expr, Predicate)>> {
-        let builder = PredicateBuilder::new(self.table.schema().fields());
-        filters
-            .into_iter()
-            .map(|expr| {
-                let expr = filter::normalize(expr, &self.schema)?;
-                let predicate = filter::paimon(&expr, &builder, false)?;
-                Ok((expr, predicate))
-            })
-            .collect()
+        expr: &Expr,
+        builder: &PredicateBuilder,
+    ) -> Result<(Expr, Predicate)> {
+        let expr = filter::normalize_scan(expr, &self.schema)?;
+        let predicate = filter::paimon(&expr, builder, false)?;
+        Ok((expr, predicate))
     }
 }
 
@@ -258,10 +257,13 @@ impl TableProvider for PaimonReadOnlyTable {
         &self,
         filters: &[&Expr],
     ) -> Result<Vec<TableProviderFilterPushDown>> {
-        // Invalid predicates must reach the caller as errors. Returning
-        // Unsupported would move the filter above an otherwise unfiltered scan.
-        self.translate(filters.iter().copied())
-            .map(|filters| vec![TableProviderFilterPushDown::Exact; filters.len()])
+        let builder = PredicateBuilder::new(self.table.schema().fields());
+        // scan() enforces translated filters at row level when Paimon can
+        // only use them for pruning.
+        filters
+            .iter()
+            .map(|expr| filter::pushdown(self.translate_scan_filter(expr, &builder)))
+            .collect()
     }
 
     async fn scan(
@@ -271,8 +273,13 @@ impl TableProvider for PaimonReadOnlyTable {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let (logical, predicates): (Vec<_>, Vec<_>) =
-            self.translate(filters)?.into_iter().unzip();
+        let builder = PredicateBuilder::new(self.table.schema().fields());
+        let (logical, predicates): (Vec<_>, Vec<_>) = filters
+            .iter()
+            .map(|expr| self.translate_scan_filter(expr, &builder))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .unzip();
         let predicate = (!predicates.is_empty()).then(|| Predicate::and(predicates));
         let filter_expr = conjunction(logical);
         let output = projected_schema(&self.schema, projection)?;
