@@ -405,6 +405,16 @@ impl LanceScan {
         })
     }
 
+    pub(crate) async fn pinned_dataset(&self) -> Result<Arc<Dataset>> {
+        Ok(Arc::clone(
+            &self
+                .handle
+                .get_or_open(|runtime| self.open_snapshot(runtime))
+                .await?
+                .dataset,
+        ))
+    }
+
     pub(crate) async fn open(
         self,
         payload: LakeSplitPayload,
@@ -449,7 +459,7 @@ impl LanceScan {
         );
         let mut columns: BTreeSet<_> =
             schema.fields().iter().map(|f| f.name().as_str()).collect();
-        if row_ranges.is_some() && columns.remove(ROW_ID) {
+        if columns.remove(ROW_ID) {
             scanner.with_row_id();
         }
         scanner

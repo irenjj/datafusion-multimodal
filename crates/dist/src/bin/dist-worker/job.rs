@@ -11,7 +11,6 @@ use std::sync::Arc;
 use datafusion::common::{Result, TableReference, plan_datafusion_err, plan_err};
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
-#[cfg(feature = "ai")]
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::SQLOptions;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -765,12 +764,14 @@ fn session(lake: bool, dag_workers: Option<usize>) -> Result<SessionContext> {
             .with_config(config)
             .with_runtime_env(runtime)
             .with_ai_registry(llm_registry()?);
-        Ok(SessionContext::new_with_state(builder.build()))
+        super::business_udf::build_session(builder)
     }
     #[cfg(not(feature = "ai"))]
     {
         let _ = lake;
-        Ok(SessionContext::new_with_config(config))
+        super::business_udf::build_session(
+            SessionStateBuilder::new_with_default_features().with_config(config),
+        )
     }
 }
 
@@ -784,6 +785,8 @@ pub(super) fn codecs() -> Result<DistCodecs> {
     };
     #[cfg(feature = "lake")]
     let codecs = codecs.with_lake()?;
+    #[cfg(feature = "business-udf")]
+    let codecs = codecs.with_business_udfs()?;
     Ok(codecs)
 }
 

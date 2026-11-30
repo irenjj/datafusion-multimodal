@@ -6,6 +6,9 @@
 
 #[cfg(feature = "ai")]
 mod ai;
+#[cfg(feature = "business-udf")]
+#[doc(hidden)]
+pub mod business_udf;
 mod codec;
 mod dag;
 mod fingerprint;

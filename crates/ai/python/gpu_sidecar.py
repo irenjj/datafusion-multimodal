@@ -6,28 +6,25 @@
 
 import argparse
 import asyncio
-from contextlib import asynccontextmanager, suppress
-import io
+from contextlib import suppress
 import json
 import math
 from pathlib import Path
-import socket
-import struct
 
 import pyarrow as pa
 import pyarrow.ipc as ipc
 
+from ipc_transport import (
+    HEADER, MAX_FRAME_BYTES, ProtocolError, encode_ipc, listen, read_frame,
+    validate_ipc_frame, write_frame,
+)
+
 
 MAGIC = b"DF-AIIPC"
 VERSION = 1
-HEADER = struct.Struct("!8sHII")
 DEFAULT_FRAME_BYTES = 64 << 20
-MAX_FRAME_BYTES = 256 << 20
 MAX_METADATA_BYTES = 1 << 20
-CHUNK_BYTES = 16 << 10
 MAX_DIMENSION = 1 << 20
-IPC_PREFIX = struct.Struct("<4sI")
-IPC_MARKER = b"\xff" * 4
 
 REQUEST_SCHEMA = pa.schema(
     [
@@ -73,21 +70,6 @@ def response_schema(dimension):
     )
 
 
-class ProtocolError(ValueError):
-    """The request or response does not satisfy the wire contract."""
-
-
-async def _read_frame(reader, length):
-    # The caller validates length before reading any frame bytes.
-    frame = bytearray()
-    while len(frame) < length:
-        chunk = await reader.read(min(CHUNK_BYTES, length - len(frame)))
-        if not chunk:
-            raise ProtocolError("truncated frame")
-        frame.extend(chunk)
-    return frame
-
-
 def _reject_constant(_):
     raise ProtocolError("non-finite JSON metadata number")
 
@@ -120,69 +102,6 @@ def _dimension(meta):
     return dimension
 
 
-def _field_at(meta, table, field, width):
-    # Locate a FlatBuffers field without importing a second IPC parser.
-    vtable = table - struct.unpack_from("<i", meta, table)[0]
-    if vtable < 0:
-        raise ProtocolError("invalid IPC metadata vtable")
-    size, object_size = struct.unpack_from("<HH", meta, vtable)
-    if size < 4 or vtable + size > len(meta) or table + object_size > len(meta):
-        raise ProtocolError("invalid IPC metadata table")
-    entry = 4 + 2 * field
-    if entry + 2 > size:
-        return None
-    offset = struct.unpack_from("<H", meta, vtable + entry)[0]
-    if not offset:
-        return None
-    if offset < 4 or offset + width > object_size:
-        raise ProtocolError("invalid IPC metadata field")
-    return table + offset
-
-
-def _validate_ipc_frame(frame):
-    # Reject nested lengths and compression before pyarrow uses them to allocate.
-    # Arrow Message field indexes come from Message.fbs. The full Arrow parser
-    # checks the schema and array buffers after this framing pass.
-    cursor = 0
-    seen_schema = False
-    while cursor + IPC_PREFIX.size <= len(frame):
-        marker, size = IPC_PREFIX.unpack_from(frame, cursor)
-        cursor += IPC_PREFIX.size
-        if marker != IPC_MARKER or size > len(frame) - cursor:
-            break
-        if not size:
-            if seen_schema and cursor == len(frame):
-                return
-            break
-        meta = memoryview(frame)[cursor : cursor + size]
-        cursor += size
-        try:
-            table = struct.unpack_from("<I", meta)[0]
-            header_type = _field_at(meta, table, 1, 1)
-            length = _field_at(meta, table, 3, 8)
-            body_bytes = (
-                0 if length is None else struct.unpack_from("<q", meta, length)[0]
-            )
-            if not 0 <= body_bytes <= len(frame) - cursor:
-                break
-            kind = None if header_type is None else meta[header_type]
-            if kind == 1 and not seen_schema and body_bytes == 0:  # Schema
-                seen_schema = True
-            elif kind == 3 and seen_schema:  # RecordBatch
-                header = _field_at(meta, table, 2, 4)
-                if header is None:
-                    break
-                batch = header + struct.unpack_from("<I", meta, header)[0]
-                if _field_at(meta, batch, 3, 4) is not None:  # compression
-                    raise ProtocolError("compressed IPC batches are unsupported")
-            else:
-                break
-            cursor += body_bytes
-        except struct.error as error:
-            raise ProtocolError("invalid IPC message metadata") from error
-    raise ProtocolError("invalid IPC stream framing")
-
-
 def _validate_ids(table, count):
     if table.num_rows != count:
         raise ProtocolError("unexpected row count")
@@ -193,32 +112,6 @@ def _validate_ids(table, count):
             if row_id is None or row_id >= count or seen[row_id]:
                 raise ProtocolError("invalid or duplicate row_id")
             seen[row_id] = 1
-
-
-class _FrameSink(io.RawIOBase):
-    def __init__(self, limit):
-        self.buffer = pa.BufferOutputStream()
-        self.limit = limit
-
-    def writable(self):
-        return True
-
-    def tell(self):
-        return self.buffer.tell()
-
-    def write(self, data):
-        if len(data) > self.limit - self.tell():
-            raise ProtocolError("response frame exceeds its byte limit")
-        return self.buffer.write(data)
-
-
-def _encode_response(table, limit):
-    sink = _FrameSink(limit)
-    with ipc.new_stream(
-        sink, table.schema, options=ipc.IpcWriteOptions(compression=None)
-    ) as writer:
-        writer.write_table(table)
-    return sink.buffer.getvalue()
 
 
 class ArrowIpcGpuServer:
@@ -236,23 +129,9 @@ class ArrowIpcGpuServer:
         """Return a pyarrow.Table with the response schema and the same row IDs."""
         raise NotImplementedError
 
-    @asynccontextmanager
-    async def listen(self, socket_path):
+    def listen(self, socket_path):
         """Bind a new socket. The owning process should use a private directory."""
-        path = Path(socket_path)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-            # bind() rejects a pre-existing path, including another live listener.
-            listener.bind(str(path))
-            bound = path.stat()
-            try:
-                server = await asyncio.start_unix_server(self._handle, sock=listener)
-                async with server:
-                    yield server
-            finally:
-                with suppress(FileNotFoundError):
-                    current = path.stat()
-                    if (current.st_dev, current.st_ino) == (bound.st_dev, bound.st_ino):
-                        path.unlink()
+        return listen(self._handle, socket_path)
 
     async def _handle(self, reader, writer):
         try:
@@ -282,10 +161,10 @@ class ArrowIpcGpuServer:
             raise ProtocolError("invalid metadata length")
         if not 1 <= frame_size <= self.max_frame_bytes:
             raise ProtocolError("invalid request frame length")
-        meta = _read_metadata(await _read_frame(reader, metadata_size))
+        meta = _read_metadata(await read_frame(reader, metadata_size))
         dimension = _dimension(meta)
-        frame = await _read_frame(reader, frame_size)
-        _validate_ipc_frame(frame)
+        frame = await read_frame(reader, frame_size)
+        validate_ipc_frame(frame)
         with ipc.open_stream(frame) as stream:
             if stream.schema != REQUEST_SCHEMA:
                 raise ProtocolError("unexpected request schema")
@@ -326,11 +205,9 @@ class ArrowIpcGpuServer:
             raise ProtocolError("unexpected response schema")
         response.validate(full=True)
         _validate_ids(response, table.num_rows)
-        encoded = memoryview(_encode_response(response, self.max_frame_bytes))
-        writer.write(HEADER.pack(MAGIC, VERSION, 0, len(encoded)))
-        for offset in range(0, len(encoded), CHUNK_BYTES):
-            writer.write(encoded[offset : offset + CHUNK_BYTES])
-            await writer.drain()
+        await write_frame(
+            writer, MAGIC, VERSION, b"", encode_ipc(response, self.max_frame_bytes)
+        )
 
 
 class EchoBackend(ArrowIpcGpuServer):
