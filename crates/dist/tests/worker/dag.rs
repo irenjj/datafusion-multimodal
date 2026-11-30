@@ -399,7 +399,7 @@ fn dag_lake_residuals_preserve_projection_and_limit() -> Result<()> {
         assert!(spec["dag"]["stages"][0]["task_count"].as_u64().unwrap() > 1);
         let published = execute_job(&job, &spec)?;
         assert_eq!(published["manifest"]["output_rows"], expected.len());
-        let rows = super::query_stage(&root, "SELECT * FROM data ORDER BY id")?;
+        let rows = query_stage(&root, "SELECT * FROM data ORDER BY id")?;
         let expected: Vec<_> = expected.iter().map(|id| json!({"id":id})).collect();
         assert_eq!(rows, expected, "{sql}");
     }

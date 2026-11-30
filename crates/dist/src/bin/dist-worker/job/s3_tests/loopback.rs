@@ -41,6 +41,7 @@ async fn paimon_plans_and_replays_pinned_s3_snapshot() -> Result<()> {
     };
     let planning_options = || PlanningOptions {
         sql: "SELECT id FROM items".into(),
+        input_dialect: InputDialect::Ansi,
         tables: vec![],
         stage_tables: vec![],
         stage_dlq_tables: vec![],
