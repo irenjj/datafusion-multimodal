@@ -256,7 +256,9 @@ impl PlanningOptions {
         }
         #[cfg(feature = "lake")]
         let mut lance_bindings = Vec::new();
-        for (flag, name, source, _version) in bindings {
+        for (flag, name, source, version) in bindings {
+            #[cfg(not(feature = "lake"))]
+            let _ = version;
             source.register_input(&ctx, input_stores)?;
             match flag {
                 "--table" => {
@@ -268,7 +270,7 @@ impl PlanningOptions {
                     .await?;
                 }
                 #[cfg(feature = "lake")]
-                "--lance-table" => lance_bindings.push((name, source, _version)),
+                "--lance-table" => lance_bindings.push((name, source, version)),
                 #[cfg(feature = "lake")]
                 "--paimon-table" => {
                     let table = PaimonReadOnlyTable::open_path(
