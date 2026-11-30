@@ -9,7 +9,7 @@
 //! This is not a public API and is for internal use only; see [API policy] for details.
 //! [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 
-mod filter;
+pub(crate) mod filter;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -447,7 +447,7 @@ fn validate_split_identity(split: &LakeSplitExt) -> Result<()> {
     validate_uri(uri)
 }
 
-fn validate_uri(uri: &str) -> Result<()> {
+pub(crate) fn validate_uri(uri: &str) -> Result<()> {
     if Path::new(uri).is_absolute() {
         return Ok(());
     }

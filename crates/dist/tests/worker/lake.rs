@@ -31,6 +31,8 @@ use super::*;
 mod backfill_tests;
 #[path = "lake/bindings.rs"]
 mod bindings;
+#[path = "lake/search.rs"]
+mod search;
 
 const IDS: [i32; 5] = [42, 7, 81, 15, 9];
 const VISIBLE_IDS: [i32; 3] = [7, 9, 42];
