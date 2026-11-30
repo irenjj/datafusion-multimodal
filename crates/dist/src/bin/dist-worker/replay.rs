@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use datafusion::common::{Result, exec_err, plan_datafusion_err, plan_err};
 use datafusion::prelude::{ParquetReadOptions, SessionContext};
-use datafusion_dist::{DlqReplay, LeaseConfig, ReplaySummary, SinkOptions};
+use datafusion_dist::{DlqReplay, InputDialect, LeaseConfig, ReplaySummary, SinkOptions};
 use serde::{Deserialize, Serialize};
 
 use super::job::{Location, PlanningOptions, StageJob, table_binding};
@@ -22,6 +22,8 @@ pub(super) struct ReplayOptions {
     base_output_root: String,
     output_root: String,
     sql: String,
+    #[serde(default)]
+    input_dialect: InputDialect,
     row_key: String,
     table: Option<String>,
     stage_table: Option<String>,
@@ -63,6 +65,7 @@ impl ReplayOptions {
             base_output_root: args.required("--base-output-root")?,
             output_root: args.required("--output-root")?,
             sql: args.required("--sql")?,
+            input_dialect: args.input_dialect()?,
             row_key: args.required("--row-key")?,
             table: args.flag("--table")?,
             stage_table: args.flag("--stage-table")?,
@@ -152,6 +155,7 @@ impl ReplayOptions {
         let job = Box::pin(StageJob::plan_with_stores(
             PlanningOptions {
                 sql: self.sql.clone(),
+                input_dialect: self.input_dialect,
                 tables: vec![format!("{name}={}", input.input_path()?)],
                 stage_tables: vec![],
                 stage_dlq_tables: vec![],
@@ -297,6 +301,9 @@ pub(super) async fn cli(mut args: Arguments) -> Result<()> {
         format!("--timeout={}", config.lease_ttl.as_secs_f64()),
         format!("--max-attempts={}", config.max_attempts),
     ]);
+    if replay.input_dialect != InputDialect::Ansi {
+        command.arg(format!("--input-dialect={}", replay.input_dialect));
+    }
     for (flag, value) in [
         ("--table", replay.table),
         ("--stage-table", replay.stage_table),

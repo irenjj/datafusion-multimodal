@@ -172,7 +172,8 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
               splits_per_minute=None, secrets=None, secrets_file=None,
               stage_tables=None, stage_dlq_tables=None, lance_tables=None, paimon_tables=None,
               max_rpm=None, max_tpm=None, adaptive_concurrency=False,
-              adaptive_cooldown=None, adaptive_increase_every=None) -> StageResult:
+              adaptive_cooldown=None, adaptive_increase_every=None,
+              input_dialect=None) -> StageResult:
     """Plan, run and finalize a stage through the Ray driver CLI.
 
     Table bindings are mappings of names to locations or iterables of
@@ -185,12 +186,14 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
     ``timeout`` is the per-attempt timeout in seconds. Supply worker environment
     variables through ``secrets`` (JSON sent on stdin) or a regular
     ``secrets_file`` with mode 0600.
+    ``input_dialect`` accepts ``ansi`` (default), ``spark`` or ``starrocks``.
     """
     if __package__:
         from . import ray_driver
     else:
         import ray_driver
 
+    dialect_args = ray_driver._input_dialect_args(input_dialect)
     ray_driver._validate_ray_address(ray_address)
     ray_driver._validate_dispatch(timeout, concurrency, max_attempts)
     limiter, rate_flags = _rate_limit_args(
@@ -226,6 +229,7 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
             f"--worker={os.fspath(worker)}", f"--sql={sql}", f"--output-root={_uri(root)}",
             "--job", str(Path(directory) / "stage-job.json"),
             f"--concurrency={concurrency}", f"--timeout={timeout}", f"--max-attempts={max_attempts}",
+            *dialect_args,
         ]
         command.extend(f"{flag}={binding}" for flag, binding in bindings)
         command.extend(f"{flag}={value}" for flag, value in (
@@ -250,7 +254,7 @@ def run_dag(*, sql, output_root, tables=None, stage_tables=None, paimon_tables=N
             adaptive_concurrency=False, adaptive_cooldown=None, adaptive_increase_every=None,
             splits_per_minute=None, timeout=60.0, max_attempts=3, worker_pool=None,
             cleanup_intermediate_shuffle=False, secrets=None, secrets_file=None,
-            worker="dist-worker", ray_address=None) -> StageResult:
+            worker="dist-worker", ray_address=None, input_dialect=None) -> StageResult:
     """Execute a physical DAG and return its final Parquet result and stage publications.
 
     Use a fresh output root. Local mode runs independent child processes. Actor
@@ -258,6 +262,7 @@ def run_dag(*, sql, output_root, tables=None, stage_tables=None, paimon_tables=N
     attempt. Actor capacity can be set with either pool_size or worker_pool.
     Inputs and output must be reachable by every worker. For AI error envelopes,
     row_key identifies a non-null field present at the inference boundary.
+    ``input_dialect`` accepts ``ansi`` (default), ``spark`` or ``starrocks``.
     """
     if __package__:
         from . import dag_driver, ray_driver
@@ -265,6 +270,7 @@ def run_dag(*, sql, output_root, tables=None, stage_tables=None, paimon_tables=N
         import dag_driver
         import ray_driver
 
+    dialect_args = ray_driver._input_dialect_args(input_dialect)
     if worker_pool is not None:
         if pool_size is not None:
             raise ValueError("pool_size and worker_pool are mutually exclusive")
@@ -290,6 +296,7 @@ def run_dag(*, sql, output_root, tables=None, stage_tables=None, paimon_tables=N
         f"--worker={os.fspath(worker)}", f"--sql={sql}", f"--output-root={_uri(root)}",
         f"--execution-mode={execution_mode}", f"--concurrency={concurrency}",
         f"--timeout={timeout}", f"--max-attempts={max_attempts}", "--secrets-stdin",
+        *dialect_args,
     ]
     command.extend(f"{flag}={binding}" for flag, binding in bindings)
     command.extend(f"{flag}={value}" for flag, value in (
@@ -317,19 +324,21 @@ def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_
                max_attempts=3, secrets=None, max_global_inflight=None,
                splits_per_minute=None, max_rpm=None, max_tpm=None,
                adaptive_concurrency=False, adaptive_cooldown=None,
-               adaptive_increase_every=None) -> StageResult:
+               adaptive_increase_every=None, input_dialect=None) -> StageResult:
     """Replay failed keys and load the merged stage using the regular manifest layout.
 
     Bind the replay SQL's source to one Parquet location in ``tables``, or pass a
     ``name=path`` string in ``stage_table``. Secrets are sent as worker environment
     settings over stdin. A Ray address, pool size or coordinator limits select
     actor mode by default. With none of these options, replay runs locally.
+    ``input_dialect`` selects the replay SQL syntax as in ``run_stage``.
     """
     if __package__:
         from . import ray_driver
     else:
         import ray_driver
 
+    dialect_args = ray_driver._input_dialect_args(input_dialect)
     ray_driver._validate_ray_address(ray_address)
     ray_driver._validate_dispatch(timeout, concurrency, max_attempts)
     limiter, rate_flags = _rate_limit_args(
@@ -355,6 +364,7 @@ def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_
         f"--base-output-root={_uri(base)}", f"--output-root={_uri(root)}",
         f"--execution-mode={execution_mode}", f"--batch-size={batch_size}",
         f"--concurrency={concurrency}", f"--timeout={timeout}", f"--max-attempts={max_attempts}",
+        *dialect_args,
     ]
     command.extend(f"{flag}={binding}" for flag, binding in bindings)
     for flag, value in (("ray-address", ray_address), ("pool-size", pool_size)):

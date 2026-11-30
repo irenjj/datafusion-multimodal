@@ -7,11 +7,12 @@ use std::fmt::Debug;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::Schema;
-use datafusion::common::{Result, plan_datafusion_err, plan_err};
+use datafusion::common::{Result, not_impl_err, plan_datafusion_err, plan_err};
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
+use datafusion::logical_expr::ScalarUDF;
 use datafusion::physical_expr::PhysicalExpr;
 #[expect(deprecated)]
 use datafusion::physical_plan::coalesce_batches::CoalesceBatchesExec;
@@ -27,6 +28,8 @@ use datafusion_proto::protobuf::{
     physical_plan_node::PhysicalPlanType,
 };
 use prost::Message;
+
+use crate::sql::array_predicate;
 
 /// Execution constraints for an operator claimed by a [`NamedPhysicalExtensionCodec`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -222,6 +225,19 @@ pub(crate) struct VersionedExtensionNode {
 }
 
 impl PhysicalExtensionCodec for DistPhysicalCodec {
+    fn try_decode_udf(&self, name: &str, buf: &[u8]) -> Result<Arc<ScalarUDF>> {
+        array_predicate::decode(name, buf).unwrap_or_else(|| {
+            not_impl_err!(
+                "PhysicalExtensionCodec is not provided for scalar function {name}"
+            )
+        })
+    }
+
+    fn try_encode_udf(&self, node: &ScalarUDF, buf: &mut Vec<u8>) -> Result<()> {
+        array_predicate::encode(node, buf);
+        Ok(())
+    }
+
     fn try_decode(
         &self,
         buf: &[u8],

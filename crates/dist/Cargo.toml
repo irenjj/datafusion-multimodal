@@ -27,7 +27,7 @@ s3 = ["object_store/aws"]
 
 [dependencies]
 arrow-schema = { workspace = true, optional = true }
-datafusion = { workspace = true, features = ["parquet", "serde", "sql"] }
+datafusion = { workspace = true, features = ["nested_expressions", "parquet", "serde", "sql"] }
 datafusion-ai = { workspace = true, optional = true, features = ["session"] }
 datafusion-lake = { workspace = true, optional = true }
 datafusion-proto = { workspace = true, features = ["parquet"] }

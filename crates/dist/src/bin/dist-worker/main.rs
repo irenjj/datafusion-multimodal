@@ -15,8 +15,8 @@ use datafusion::common::{
 };
 use datafusion::prelude::SessionContext;
 use datafusion_dist::{
-    AttemptArtifact, LeaseConfig, ParquetSplitSink, PreparedStage, SinkOptions, Split,
-    SplitMetrics, gc_stage,
+    AttemptArtifact, InputDialect, LeaseConfig, ParquetSplitSink, PreparedStage,
+    SinkOptions, Split, SplitMetrics, gc_stage,
 };
 use futures::TryStreamExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -44,7 +44,8 @@ dist-worker query-stage --output-root PATH --sql SQL
 dist-worker gc-stage --output-root PATH [--dry-run]
 dist-worker replay-dlq --base-output-root BASE --output-root PATH --sql SQL --row-key COLUMN [--table name=path | --stage-table name=PATH] [--execution-mode local|actor|task] [--batch-size N] [--pool-size N] [--ray-address ADDRESS] [--secrets-stdin] [--max-rpm N] [--max-tpm N] [--adaptive-concurrency] [--adaptive-cooldown SECONDS] [--adaptive-increase-every N]
 dist-worker serve
-dist-worker run-local --sql SQL --table name=path --output-root PATH [--row-key COLUMN] [--timeout-secs N] [--max-attempts N]";
+dist-worker run-local --sql SQL --table name=path --output-root PATH [--row-key COLUMN] [--timeout-secs N] [--max-attempts N]
+SQL commands also accept --input-dialect ansi|spark|starrocks (default: ansi)";
 
 fn usage() -> String {
     let usage = USAGE.to_owned();
@@ -211,8 +212,9 @@ async fn run(command: &str, args: Result<Arguments>) -> Result<()> {
         "query-stage" => {
             let root = args.required("--output-root")?;
             let sql = args.required("--sql")?;
+            let input_dialect = args.input_dialect()?;
             args.finish()?;
-            let mut stream = job::query_stage(&root, &sql)
+            let mut stream = job::query_stage(&root, &sql, input_dialect)
                 .await?
                 .execute_stream()
                 .await?;
@@ -476,6 +478,11 @@ impl Arguments {
         }
     }
 
+    fn input_dialect(&mut self) -> Result<InputDialect> {
+        self.flag("--input-dialect")?
+            .map_or(Ok(InputDialect::default()), |value| value.parse())
+    }
+
     fn planning(&mut self) -> Result<PlanningOptions> {
         let sql = self.required("--sql")?;
         let tables = self.0.remove("--table").unwrap_or_default();
@@ -493,6 +500,7 @@ impl Arguments {
         }
         Ok(PlanningOptions {
             sql,
+            input_dialect: self.input_dialect()?,
             tables,
             stage_tables,
             stage_dlq_tables,

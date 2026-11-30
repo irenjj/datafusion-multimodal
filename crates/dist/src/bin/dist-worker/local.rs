@@ -180,6 +180,7 @@ mod tests {
         let output = directory.path().join("output");
         let job = StageJob::plan(PlanningOptions {
             sql: "SELECT id FROM t".into(),
+            input_dialect: Default::default(),
             tables: vec![format!("t={}", input.display())],
             stage_tables: vec![],
             stage_dlq_tables: vec![],
