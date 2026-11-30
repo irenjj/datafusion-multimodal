@@ -687,6 +687,38 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai -
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --all-features --test shuffle_dag
 ```
 
+### SQL input dialect
+
+Pass `input_dialect="spark"` or `input_dialect="starrocks"` to `run_stage`,
+`run_dag` or `replay_dlq` in the Python SDK. The worker SQL commands accept the
+same values through `--input-dialect`. Omit the argument or pass `ansi` to use
+the existing DataFusion parser. It uses ANSI string quoting (`'O''Brien'`)
+and accepts DataFusion array literals such as `[1, 2]`.
+
+The Spark and StarRocks modes accept backtick identifiers and backslash-escaped
+ordinary strings (`'O\'Brien'`). Double quotes delimit ordinary strings in those
+modes. The parser passes literal values and `CAST` expressions to DataFusion's
+planner. Its types and cast execution rules apply. Spark `ARRAY(...)` is
+accepted alongside bracket literals. The Spark mode uses the default Spark
+ordinary string escape rules. Spark raw strings and per-session Spark parser
+settings are outside this input surface.
+
+The worker uses DataFusion's array length and extrema, Map and Struct field
+access, and `cosine_distance`. Cosine distance is NULL for equal-width vectors
+with a zero norm, including two empty vectors, or a NULL vector or element.
+Unequal widths are an execution error. In Spark mode, `arrays_overlap` returns
+true on a shared non-NULL element, false for an empty input paired with a
+non-NULL array, and NULL for a miss between nonempty arrays containing a NULL
+element. A NULL input array returns NULL. Spark `array_contains` returns NULL
+for a NULL input or for a miss when an array element is NULL. StarRocks mode
+matches NULL elements to one another and returns false for a miss, while a
+NULL array still yields NULL. The worker encodes the input-specific predicates
+as versioned physical expressions.
+
+A `LEFT SEMI JOIN` exposes left-side columns to the surrounding query. Put a
+right-side condition in `ON` or in an explicitly filtered right-side subquery.
+Column resolution rejects an out-of-scope reference in `WHERE`.
+
 ### Segmented shuffle
 
 Each map attempt concatenates its nonempty Arrow IPC bucket streams in bucket order.

@@ -36,6 +36,9 @@ mod dag;
 #[path = "worker/gc.rs"]
 mod gc;
 
+#[path = "worker/expressions.rs"]
+mod expressions;
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 fn worker() -> Command {

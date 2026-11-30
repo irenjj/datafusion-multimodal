@@ -44,6 +44,15 @@ _WORKER_ENV = _AWS_ENV | {
     "DF_DIST_LLM_PROVIDERS", "DF_DIST_LLM_PROVIDER", "DF_DIST_LLM_BACKEND",
 }
 _TABLE_FLAGS = ("--table", "--stage-table", "--stage-dlq-table", "--lance-table", "--paimon-table")
+_INPUT_DIALECTS = ("ansi", "spark", "starrocks")
+
+
+def _input_dialect_args(input_dialect):
+    if input_dialect is None:
+        return ()
+    if input_dialect not in _INPUT_DIALECTS:
+        raise ValueError("input_dialect must be ansi, spark, or starrocks")
+    return (f"--input-dialect={input_dialect}",)
 
 
 @dataclass(frozen=True)
@@ -346,10 +355,12 @@ class WorkerCli:
 
     def __init__(self, executable, sql, tables, job_path, output_root, row_key=None,
                  *, local_executable=None, payload=None, stage_tables=(),
-                 stage_dlq_tables=(), lance_tables=(), paimon_tables=(), prepared=False):
+                 stage_dlq_tables=(), lance_tables=(), paimon_tables=(), prepared=False,
+                 input_dialect=None):
         self.executable = executable
         self.local_executable = local_executable or executable
         self.sql = sql
+        self.input_dialect = input_dialect
         self.tables = tables
         self.stage_tables = stage_tables
         self.stage_dlq_tables = stage_dlq_tables
@@ -364,6 +375,7 @@ class WorkerCli:
     def _plan_args(self, command):
         args = [command, "--sql", self.sql, "--out", str(self.job_path),
                 "--output-root", self.output_root]
+        args.extend(_input_dialect_args(self.input_dialect))
         for flag, tables in zip(_TABLE_FLAGS, (
                 self.tables, self.stage_tables, self.stage_dlq_tables, self.lance_tables,
                 self.paimon_tables)):
@@ -614,6 +626,7 @@ def _inherited_payload():
 def _replay_args(args):
     options = ["--base-output-root", args.base_output_root, "--output-root", args.output_root,
                "--sql", args.sql, "--row-key", args.row_key, "--batch-size", str(args.batch_size)]
+    options.extend(_input_dialect_args(args.input_dialect))
     for flag, tables in (("--table", args.table), ("--stage-table", args.stage_table)):
         for table in tables:
             options.extend((flag, table))
@@ -627,7 +640,8 @@ def _run_stage(stack, args, payload, limiter):
     worker = WorkerCli(args.worker, args.sql, args.table, job_path, args.output_root,
                        args.row_key, payload=payload, prepared=replay is not None,
                        stage_tables=args.stage_table, stage_dlq_tables=args.stage_dlq_table,
-                       lance_tables=args.lance_table, paimon_tables=args.paimon_table)
+                       lance_tables=args.lance_table, paimon_tables=args.paimon_table,
+                       input_dialect=args.input_dialect)
     if replay is not None:
         worker.local_executable = _worker_executable(args.worker, directory, payload)
         if args.execution_mode == "local":
@@ -762,6 +776,8 @@ def main():
     work = parser.add_mutually_exclusive_group(required=True)
     work.add_argument("--sql")
     work.add_argument("--backfill-dataset", help="Backfill a Lance dataset from --output-root")
+    parser.add_argument("--input-dialect", choices=_INPUT_DIALECTS,
+                        help="Input SQL dialect (default: ansi)")
     for flag in _TABLE_FLAGS:
         parser.add_argument(flag, action="append", default=[])
     parser.add_argument("--job")

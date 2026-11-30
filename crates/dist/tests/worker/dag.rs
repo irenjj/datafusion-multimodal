@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
-use super::{Result, input_files, successful, worker};
+use super::{Result, input_files, query_stage, successful, worker};
 
 fn plan(input: &Path, root: &Path, job: &Path, sql: &str) -> Command {
     let mut command = worker();
@@ -80,6 +80,38 @@ fn execute_job(job: &Path, spec: &Value) -> Result<Value> {
             serde_json::from_slice(&successful(finalize(job, stage_id).output()?))?;
     }
     Ok(published)
+}
+
+#[test]
+fn spark_overlap_round_trips_through_dag_and_semi_join_keeps_its_scope() -> Result<()> {
+    let dir = tempdir()?;
+    let input = dir.path().join("input");
+    input_files(&input)?;
+    let root = dir.path().join("output");
+    let job = dir.path().join("dag.json");
+    let invalid = "SELECT l.id FROM t l LEFT SEMI JOIN t r ON l.id = r.id WHERE r.id = 7";
+    expect_failure(
+        plan(&input, &root, &job, invalid).args(["--input-dialect", "spark"]),
+        "r.id",
+    )?;
+    let explicit = "SELECT l.id, arrays_overlap(array(l.id, NULL), array(7)) AS hit
+                    FROM t l LEFT SEMI JOIN t r ON l.id = r.id AND r.id > 0 ORDER BY l.id";
+    successful(
+        plan(&input, &root, &job, explicit)
+            .args(["--input-dialect", "spark"])
+            .output()?,
+    );
+    let document = serde_json::from_slice(&fs::read(&job)?)?;
+    let result = execute_job(&job, &document)?;
+    assert_eq!(result["manifest"]["output_rows"], 2);
+    assert_eq!(
+        query_stage(&root, "SELECT * FROM data ORDER BY id")?,
+        [
+            json!({"id": 7, "hit": true}),
+            json!({"id": 11, "hit": null}),
+        ]
+    );
+    Ok(())
 }
 
 #[test]

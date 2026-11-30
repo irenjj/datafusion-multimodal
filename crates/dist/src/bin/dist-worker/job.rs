@@ -26,8 +26,9 @@ use datafusion_ai::llm::{OpenAiHttpBackend, OpenAiHttpConfig};
 #[cfg(feature = "ai")]
 use datafusion_ai::{ObjectStoreMediaResolver, SessionStateBuilderAiExt};
 use datafusion_dist::{
-    DistCodecs, LocalWorker, ParquetSplitSink, SinkOptions, Split, StageOutputReader,
-    StagePlan, split_plan_for_distribution_with_codecs,
+    DistCodecs, InputDialect, LocalWorker, ParquetSplitSink, SinkOptions, Split,
+    StageOutputReader, StagePlan, split_plan_for_distribution_with_codecs,
+    sql_with_input_dialect,
 };
 #[cfg(feature = "ai")]
 use datafusion_dist::{DistExtensionRegistry, LlmExecCodec};
@@ -55,6 +56,8 @@ const PROVIDERS_ENV: &str = "DF_DIST_LLM_PROVIDERS";
 #[serde(deny_unknown_fields)]
 pub(super) struct PlanningOptions {
     pub(super) sql: String,
+    #[serde(default)]
+    pub(super) input_dialect: InputDialect,
     #[serde(default)]
     pub(super) tables: Vec<String>,
     #[serde(default)]
@@ -302,7 +305,7 @@ impl PlanningOptions {
                 ctx.register_table(name, Arc::new(table))?;
             }
         }
-        ctx.sql_with_options(&self.sql, read_only_sql())
+        sql_with_input_dialect(&ctx, &self.sql, self.input_dialect, read_only_sql())
             .await?
             .create_physical_plan()
             .await
@@ -365,6 +368,7 @@ pub(super) fn table_binding<'a>(
 pub(super) async fn query_stage(
     root: &str,
     sql: &str,
+    input_dialect: InputDialect,
 ) -> Result<datafusion::dataframe::DataFrame> {
     #[cfg(feature = "ai")]
     let ctx = datafusion_ai::session_context_with_ai();
@@ -375,7 +379,7 @@ pub(super) async fn query_stage(
     let stage = location.open_stage(&ctx).await?;
     ctx.register_table("data", stage.data_table())?;
     ctx.register_table("dlq", stage.dlq_table())?;
-    ctx.sql_with_options(sql, read_only_sql()).await
+    sql_with_input_dialect(&ctx, sql, input_dialect, read_only_sql()).await
 }
 
 #[cfg(feature = "lake")]

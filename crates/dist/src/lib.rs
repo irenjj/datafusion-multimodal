@@ -21,6 +21,7 @@ mod s3_create_copy;
 mod scheduler;
 mod shuffle;
 mod sink;
+mod sql;
 
 #[cfg(feature = "ai")]
 pub use ai::LlmExecCodec;
@@ -64,3 +65,4 @@ pub use shuffle::{
     ShuffleWriteOptions,
 };
 pub use sink::{AttemptArtifact, ParquetSplitSink, SinkOptions, StageManifest};
+pub use sql::{InputDialect, sql_with_input_dialect};

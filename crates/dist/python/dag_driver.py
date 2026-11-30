@@ -114,7 +114,7 @@ def run_dag(stack, args, payload, limiter):
         args.worker, args.sql, args.table, args.job or Path(directory) / "dag-job.json",
         args.output_root, args.row_key, payload=payload, stage_tables=args.stage_table,
         stage_dlq_tables=args.stage_dlq_table, lance_tables=args.lance_table,
-        paimon_tables=args.paimon_table,
+        paimon_tables=args.paimon_table, input_dialect=args.input_dialect,
         local_executable=_worker_executable(args.worker, directory, payload),
     )
     job = worker.plan_dag(args.concurrency, args.max_attempts)

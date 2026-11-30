@@ -274,6 +274,28 @@ class StageResultTests(unittest.TestCase):
 
 
 class RunStageTests(unittest.TestCase):
+    def test_input_dialect_is_explicit_and_sql_is_forwarded_unchanged(self):
+        sql = r"SELECT CAST('O\'Brien' AS STRING) AS `a``b` FROM t"
+        cases = (
+            (run_stage, {"tables": {"t": "/input"}}),
+            (stage_sdk.run_dag, {"tables": {"t": "/input"}}),
+            (replay_dlq, {"base_output_root": "/base", "row_key": "id"}),
+        )
+        for run_sql, kwargs in cases:
+            with self.subTest(entry=run_sql.__name__), patch("stage_sdk.subprocess.run") as run:
+                run.return_value = subprocess.CompletedProcess([], 1, "", "stop after dispatch")
+                for dialect in (None, "ansi", "spark", "starrocks"):
+                    with self.assertRaisesRegex(RuntimeError, "stop after dispatch"):
+                        run_sql(sql=sql, output_root="/output", input_dialect=dialect, **kwargs)
+                    args = run.call_args.args[0]
+                    self.assertIn(f"--sql={sql}", args)
+                    self.assertEqual([arg for arg in args if arg.startswith("--input-dialect=")],
+                                     [] if dialect is None else [f"--input-dialect={dialect}"])
+                run.reset_mock()
+                with self.assertRaisesRegex(ValueError, "input_dialect"):
+                    run_sql(sql=sql, output_root="/output", input_dialect="auto", **kwargs)
+                run.assert_not_called()
+
     def test_runs_through_driver_cli_with_temporary_job(self):
         with (tempfile.TemporaryDirectory() as directory,
               patch("stage_sdk.subprocess.run") as invoke):
