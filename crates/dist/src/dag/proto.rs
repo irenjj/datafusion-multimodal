@@ -77,6 +77,23 @@ impl PhysicalProtoConverterExtension for DagProtoConverter {
         if let Some(proto) = super::lake::encode(plan)? {
             return Ok(proto);
         }
+        #[cfg(all(feature = "ai", feature = "lake"))]
+        if let Some(llm) = plan.downcast_ref::<datafusion_ai::llm::LlmExec>() {
+            // DataFusion's anonymous extension fallback bypasses this converter
+            // for direct children. Lake children need the DAG split assignments.
+            let child = self.execution_plan_to_proto(llm.input(), codec)?;
+            let mut node = Vec::new();
+            codec.try_encode(Arc::clone(plan), &mut node, self)?;
+            return Ok(PhysicalPlanNode {
+                physical_plan_type: Some(PhysicalPlanType::Extension(
+                    datafusion_proto::protobuf::PhysicalExtensionNode {
+                        node,
+                        inputs: vec![child],
+                        plan_name: None,
+                    },
+                )),
+            });
+        }
         PhysicalPlanNode::try_from_physical_plan_with_converter(
             Arc::clone(plan),
             codec,

@@ -82,6 +82,38 @@ pub(super) fn execute_job(job: &Path, spec: &Value) -> Result<Value> {
     Ok(published)
 }
 
+#[cfg(all(feature = "ai", feature = "lake"))]
+#[test]
+fn dag_llm_preserves_direct_lance_scan_assignments() -> Result<()> {
+    let dir = tempdir()?;
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lance");
+    let root = dir.path().join("output");
+    let job = dir.path().join("dag.json");
+    let sql = "SELECT llm(CAST(id AS VARCHAR), 'mock', '{}') AS result FROM t";
+    successful(
+        worker()
+            .args(["plan-dag", "--workers", "4", "--sql", sql, "--lance-table"])
+            .arg(format!("t={}", input.display()))
+            .arg("--output-root")
+            .arg(&root)
+            .arg("--out")
+            .arg(&job)
+            .output()?,
+    );
+    let spec: Value = serde_json::from_slice(&fs::read(&job)?)?;
+    assert!(spec["dag"]["stages"][0]["task_count"].as_u64().unwrap() > 1);
+    let result = execute_job(&job, &spec)?;
+    assert_eq!(result["manifest"]["dlq_rows"], 0);
+    assert_eq!(
+        query_stage(
+            &root,
+            "SELECT COUNT(*) AS n, COUNT(result) AS accepted FROM data"
+        )?,
+        [json!({"n": 7, "accepted": 7})]
+    );
+    Ok(())
+}
+
 #[test]
 fn spark_overlap_round_trips_through_dag_and_semi_join_keeps_its_scope() -> Result<()> {
     let dir = tempdir()?;
