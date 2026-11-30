@@ -374,7 +374,7 @@ class RayWorkerTests(unittest.TestCase):
     def test_task_spread_keeps_paimon_aws_settings_at_the_execution_node(self):
         ray = Mock()
         worker = WorkerCli("worker", "SELECT id FROM p", (), "job.json", "/output",
-                           paimon_tables=("p=s3://warehouse/items",), payload={
+                           paimon_tables=("p=\x1bs\t3://warehouse/items",), payload={
                                "AWS_ACCESS_KEY_ID": "coordinator-key",
                                "AWS_SECRET_ACCESS_KEY": "coordinator-secret",
                                "AWS_SESSION_TOKEN": "coordinator-token",

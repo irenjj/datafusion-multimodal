@@ -45,6 +45,8 @@ _WORKER_ENV = _AWS_ENV | {
     "DF_DIST_LLM_PROVIDERS", "DF_DIST_LLM_PROVIDER", "DF_DIST_LLM_BACKEND",
 }
 _TABLE_FLAGS = ("--table", "--stage-table", "--stage-dlq-table", "--lance-table", "--paimon-table")
+_URL_LEADING_CONTROLS = "".join(map(chr, range(33)))
+_URL_EMBEDDED_CONTROLS = str.maketrans("", "", "\t\r\n")
 
 
 @dataclass(frozen=True)
@@ -585,7 +587,7 @@ def _table_bindings(*groups, required=True):
                 raise ValueError(f"{flag} expects name=path bindings")
             if flag == "--paimon-table" and _is_paimon_s3_path(path):
                 try:
-                    uri = urlsplit(path)
+                    uri = urlsplit(path.lstrip(_URL_LEADING_CONTROLS))
                 except ValueError:
                     raise ValueError("--paimon-table requires a credential-free S3 URI") from None
                 if not uri.netloc or any(c in uri.netloc for c in "@:") or "?" in path or "#" in path:
@@ -600,10 +602,10 @@ def _table_bindings(*groups, required=True):
 
 
 def _is_paimon_s3_path(path):
-    # Match URL parsing's handling of embedded tabs and newlines and its
-    # case-insensitive scheme. A local path can still contain those characters.
-    scheme, colon, _ = path.partition(":")
-    return bool(colon) and scheme.translate(str.maketrans("", "", "\t\r\n")).lstrip().lower() == "s3"
+    # Use the same URL normalization as the Rust planner when deciding
+    # whether AWS settings stay on the execution node.
+    scheme, colon, _ = path.lstrip(_URL_LEADING_CONTROLS).partition(":")
+    return bool(colon) and scheme.translate(_URL_EMBEDDED_CONTROLS).lower() == "s3"
 
 
 def _ray_worker_payload(worker):

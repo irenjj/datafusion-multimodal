@@ -277,13 +277,13 @@ fn dag_lake_rebuilds_pinned_sources_across_worker_processes() -> Result<()> {
                 "--sql",
                 "SELECT * FROM t",
                 "--paimon-table",
-                "t=s3://fixture/path",
+                "t=s3://user:fixture-secret@fixture/path",
             ])
             .arg("--output-root")
             .arg(dir.path().join("remote"))
             .arg("--out")
             .arg(dir.path().join("remote.json")),
-        "Paimon table bindings currently require a local path",
+        "Object store URLs cannot contain embedded credentials",
     )?;
     Ok(())
 }
