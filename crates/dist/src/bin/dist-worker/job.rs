@@ -448,7 +448,9 @@ pub(super) async fn build_lance_index(
 }
 
 #[cfg(feature = "lake")]
-fn connect_lake(locations: &[&Location]) -> Result<(SessionContext, LakeObjectStores)> {
+pub(super) fn connect_lake(
+    locations: &[&Location],
+) -> Result<(SessionContext, LakeObjectStores)> {
     let ctx = SessionContext::new();
     let mut origins = BTreeSet::new();
     for location in locations {
