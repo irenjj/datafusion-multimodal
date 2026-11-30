@@ -35,6 +35,8 @@ use datafusion::physical_plan::{
     repartition::RepartitionExec,
     sorts::{sort::SortExec, sort_preserving_merge::SortPreservingMergeExec},
 };
+#[cfg(feature = "lake")]
+use datafusion_lake::search::{SearchCandidatesExec, SearchMergeExec};
 use datafusion_proto::physical_plan::PhysicalProtoConverterExtension;
 
 use crate::fingerprint::plan_fingerprint;
@@ -143,6 +145,25 @@ impl Planner<'_> {
         }
         if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
             return self.join(plan, join);
+        }
+
+        #[cfg(feature = "lake")]
+        {
+            if plan.is::<SearchCandidatesExec>() {
+                return Ok(Arc::clone(plan));
+            }
+            if let Some(search) = plan.downcast_ref::<SearchMergeExec>() {
+                let input = self.lower(search.children()[0])?;
+                let input = if partitions(input.as_ref()) > 1 {
+                    self.gather(&input, InputMode::Buckets)?
+                } else {
+                    input
+                };
+                return Arc::clone(plan).replace_children(
+                    vec![input],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                );
+            }
         }
 
         if let Some(source) = plan.downcast_ref::<DataSourceExec>() {
