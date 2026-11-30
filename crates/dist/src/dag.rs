@@ -5,6 +5,7 @@
 mod cleanup;
 mod executor;
 mod input;
+mod join;
 #[cfg(feature = "lake")]
 mod lake;
 mod metrics;

@@ -8,7 +8,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion_catalog::{Session, TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion_common::{
-    Result, ScalarValue, internal_err, plan_datafusion_err, plan_err,
+    Result, ScalarValue, internal_err, not_impl_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::{Expr, TableProviderFilterPushDown, TableType};
 use datafusion_physical_plan::{ExecutionPlan, empty::EmptyExec};
@@ -17,10 +17,11 @@ use paimon::spec::{Predicate, ROW_ID_FIELD_NAME};
 
 use crate::scan::projected_schema;
 
-use super::exec::FusedScoreExec;
+use super::distributed::plan_search;
+use super::exec::{FusedScoreExec, OutputColumn};
 use super::{
-    DEFAULT_RRF_K, Engine, LakeSearchCatalog, PinnedLakeTable, SCORE, SearchRequest,
-    TextQuery, lance, paimon as paimon_search, rrf_fuse, validate,
+    DEFAULT_RRF_K, DISTANCE, Engine, FusedRow, LakeSearchCatalog, PinnedLakeTable, SCORE,
+    SearchRequest, TextQuery, lance, paimon as paimon_search, rrf_fuse, validate,
 };
 
 /// Create the vector retrieval table function for a [`LakeSearchCatalog`].
@@ -62,9 +63,12 @@ struct VectorSearch(Arc<LakeSearchCatalog>);
 
 impl TableFunctionImpl for VectorSearch {
     fn call_with_args(&self, args: TableFunctionArgs) -> Result<Arc<dyn TableProvider>> {
-        let [table, column, vector, k] = args.exprs() else {
-            return plan_err!("vector_search expects 4 arguments");
+        let [table, column, vector, k, optional @ ..] = args.exprs() else {
+            return plan_err!("vector_search expects 4 to 6 arguments");
         };
+        if optional.len() > 2 {
+            return plan_err!("vector_search expects 4 to 6 arguments");
+        }
         let table = self.0.resolve(string(table, "table name")?)?;
         let request = SearchRequest {
             vector_column: string(column, "vector column")?.into(),
@@ -73,9 +77,25 @@ impl TableFunctionImpl for VectorSearch {
             k: top_k(k)?,
             rrf_k: DEFAULT_RRF_K,
             vector_weight: 1.0,
-            filter: None,
+            filter: prefilter(optional.first(), &table.schema(), args.session())?,
+            max_distance: optional
+                .get(1)
+                .map(|expr| {
+                    if literal(expr, "max_distance")?.is_null() {
+                        return Ok(None);
+                    }
+                    let value = number(expr, "max_distance")? as f32;
+                    if !value.is_finite() {
+                        return plan_err!(
+                            "Lake search max_distance must be a finite Float32"
+                        );
+                    }
+                    Ok(Some(value))
+                })
+                .transpose()?
+                .flatten(),
         };
-        SearchProvider::try_new(table, request)
+        SearchProvider::try_new(table, request, self.0.distributed_lance)
     }
 }
 
@@ -115,16 +135,6 @@ impl TableFunctionImpl for HybridSearch {
             .map(|expr| weight(expr, "text_weight"))
             .transpose()?
             .unwrap_or(1.0);
-        let filter = optional
-            .get(3)
-            .map(|expr| {
-                validate::filter_sql(
-                    string(expr, "filter_sql")?,
-                    &table.schema(),
-                    args.session(),
-                )
-            })
-            .transpose()?;
         let request = SearchRequest {
             vector_column: string(vector_column, "vector column")?.into(),
             vector: validate::vector(string(vector, "query vector")?)?,
@@ -136,9 +146,10 @@ impl TableFunctionImpl for HybridSearch {
             k: top_k(k)?,
             rrf_k,
             vector_weight,
-            filter,
+            filter: prefilter(optional.get(3), &table.schema(), args.session())?,
+            max_distance: None,
         };
-        SearchProvider::try_new(table, request)
+        SearchProvider::try_new(table, request, self.0.distributed_lance)
     }
 }
 
@@ -180,14 +191,31 @@ fn top_k(expr: &Expr) -> Result<usize> {
         .map_err(|_| plan_datafusion_err!("Lake search k is too large"))
 }
 
-fn weight(expr: &Expr, name: &str) -> Result<f64> {
+fn number(expr: &Expr, name: &str) -> Result<f64> {
     let value = literal(expr, name)?;
     if value.data_type().is_numeric()
-        && let Ok(ScalarValue::Float64(Some(weight))) = value.cast_to(&DataType::Float64)
+        && let Ok(ScalarValue::Float64(Some(value))) = value.cast_to(&DataType::Float64)
     {
-        return validate::weight(weight, name);
+        return Ok(value);
     }
     plan_err!("Lake search {name} must be a non-null numeric literal")
+}
+
+fn weight(expr: &Expr, name: &str) -> Result<f64> {
+    validate::weight(number(expr, name)?, name)
+}
+
+fn prefilter(
+    value: Option<&Expr>,
+    schema: &SchemaRef,
+    session: &dyn Session,
+) -> Result<Option<Expr>> {
+    match value {
+        Some(expr) if !literal(expr, "filter_sql")?.is_null() => {
+            validate::filter_sql(string(expr, "filter_sql")?, schema, session).map(Some)
+        }
+        _ => Ok(None),
+    }
 }
 
 #[derive(Debug)]
@@ -196,24 +224,34 @@ struct SearchProvider {
     schema: SchemaRef,
     request: SearchRequest,
     paimon_filter: Option<Predicate>,
+    distributed: bool,
 }
 
 impl SearchProvider {
     fn try_new(
         table: Arc<PinnedLakeTable>,
         request: SearchRequest,
+        distributed: bool,
     ) -> Result<Arc<dyn TableProvider>> {
         validate::limits(request.k, request.rrf_k)?;
         let paimon_filter = match &table.0 {
             Engine::Lance(_) => None,
             Engine::Paimon(table) => {
+                if distributed || request.max_distance.is_some() {
+                    return not_impl_err!(
+                        "Lake distributed retrieval and max_distance require Lance"
+                    );
+                }
                 paimon_search::validate_table(table)?;
                 paimon_search::predicate(table, &request)?
             }
         };
-        validate::indices(&table, &request)?;
+        if !distributed {
+            validate::indices(&table, &request)?;
+        }
         let source = table.schema();
         let reserved: &[&str] = match &table.0 {
+            Engine::Lance(_) if distributed => &[SCORE, DISTANCE, ROW_ID, ROW_ADDR],
             Engine::Lance(_) => &[SCORE, ROW_ID, ROW_ADDR],
             Engine::Paimon(_) => &[SCORE, ROW_ID_FIELD_NAME],
         };
@@ -224,6 +262,9 @@ impl SearchProvider {
         }
         let mut fields = source.fields().to_vec();
         fields.push(Arc::new(Field::new(SCORE, DataType::Float32, false)));
+        if distributed {
+            fields.push(Arc::new(Field::new(DISTANCE, DataType::Float32, true)));
+        }
         let schema =
             Arc::new(Schema::new_with_metadata(fields, source.metadata().clone()));
         Ok(Arc::new(Self {
@@ -231,6 +272,7 @@ impl SearchProvider {
             schema,
             request,
             paimon_filter,
+            distributed,
         }))
     }
 }
@@ -257,7 +299,7 @@ impl TableProvider for SearchProvider {
 
     async fn scan(
         &self,
-        _state: &dyn Session,
+        state: &dyn Session,
         projection: Option<&[usize]>,
         filters: &[Expr],
         limit: Option<usize>,
@@ -268,6 +310,19 @@ impl TableProvider for SearchProvider {
             );
         }
         let schema = projected_schema(&self.schema, projection)?;
+        if self.distributed {
+            let Engine::Lance(table) = &self.table.0 else {
+                return internal_err!("Distributed index search requires a Lance table");
+            };
+            return plan_search(
+                Arc::clone(table),
+                self.request.clone(),
+                schema,
+                state.config_options().execution.target_partitions,
+                limit,
+            )
+            .await;
+        }
         if limit == Some(0) {
             return Ok(Arc::new(EmptyExec::new(schema)));
         }
@@ -284,40 +339,54 @@ impl TableProvider for SearchProvider {
             self.request.k,
             &[(self.request.vector_weight, &vector), (text_weight, &text)],
         )?;
-        if rows.is_empty() {
-            return Ok(Arc::new(EmptyExec::new(schema)));
-        }
-        let fields = schema.fields().iter().filter(|field| field.name() != SCORE);
-        let mut input_fields = Vec::new();
-        for field in fields {
-            if !input_fields.contains(field) {
-                input_fields.push(Arc::clone(field));
-            }
-        }
-        let projection = schema
-            .fields()
-            .iter()
-            .map(|field| input_fields.iter().position(|input| input == field))
-            .collect();
-        let (key_name, key_type, nullable) = match &self.table.0 {
-            Engine::Lance(_) => (ROW_ID, DataType::UInt64, false),
-            Engine::Paimon(_) => (ROW_ID_FIELD_NAME, DataType::Int64, true),
-        };
-        input_fields.push(Arc::new(Field::new(key_name, key_type, nullable)));
-        let input_schema = Arc::new(Schema::new_with_metadata(
-            input_fields,
-            schema.metadata().clone(),
-        ));
-        let input = match &self.table.0 {
-            Engine::Lance(table) => {
-                lance::scan_with_row_addrs(table, input_schema, &rows)?
-            }
-            Engine::Paimon(table) => {
-                paimon_search::scan_with_row_ranges(table, input_schema, &rows).await?
-            }
-        };
-        Ok(Arc::new(FusedScoreExec::try_new(
-            input, schema, projection, key_name, rows,
-        )?))
+        materialize(&self.table.0, schema, rows, None).await
     }
+}
+
+pub(super) async fn materialize(
+    table: &Engine,
+    schema: SchemaRef,
+    rows: Vec<FusedRow>,
+    distances: Option<Vec<Option<f32>>>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if rows.is_empty() {
+        return Ok(Arc::new(EmptyExec::new(schema)));
+    }
+    let mut input_fields = Vec::new();
+    let projection = schema
+        .fields()
+        .iter()
+        .map(|field| match field.name().as_str() {
+            SCORE => OutputColumn::Score,
+            DISTANCE if distances.is_some() => OutputColumn::Distance,
+            _ => {
+                let index = input_fields
+                    .iter()
+                    .position(|input| input == field)
+                    .unwrap_or_else(|| {
+                        input_fields.push(Arc::clone(field));
+                        input_fields.len() - 1
+                    });
+                OutputColumn::Source(index)
+            }
+        })
+        .collect();
+    let (key_name, key_type, nullable) = match table {
+        Engine::Lance(_) => (ROW_ID, DataType::UInt64, false),
+        Engine::Paimon(_) => (ROW_ID_FIELD_NAME, DataType::Int64, true),
+    };
+    input_fields.push(Arc::new(Field::new(key_name, key_type, nullable)));
+    let input_schema = Arc::new(Schema::new_with_metadata(
+        input_fields,
+        schema.metadata().clone(),
+    ));
+    let input = match table {
+        Engine::Lance(table) => lance::scan_with_row_addrs(table, input_schema, &rows)?,
+        Engine::Paimon(table) => {
+            paimon_search::scan_with_row_ranges(table, input_schema, &rows).await?
+        }
+    };
+    Ok(Arc::new(FusedScoreExec::try_new(
+        input, schema, projection, key_name, rows, distances,
+    )?))
 }

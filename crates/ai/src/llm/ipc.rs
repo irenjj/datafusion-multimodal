@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,14 +19,15 @@ use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{
     DataType, Field, Fields, Float32Type, Schema, UInt32Type, UInt64Type,
 };
-use arrow::ipc::{
-    MessageHeader, reader::StreamReader, root_as_message, writer::StreamWriter,
-};
+use arrow::ipc::reader::StreamReader;
+#[cfg(test)]
+use arrow::ipc::writer::StreamWriter;
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
 use datafusion_common::{Result, plan_err};
 use serde::Serialize;
 use serde_json::{Map, Value};
+#[cfg(test)]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
@@ -35,16 +36,20 @@ use super::{
     LlmEmbeddingResponse, LlmMultimodalEmbedRequest, LlmOptions, LlmRequest,
     LlmRerankDocument, LlmRerankRequest, LlmResponse, LlmUsage, SchemaMode, TaskKind,
 };
+#[cfg(test)]
+use crate::ipc_transport::HEADER_BYTES;
+use crate::ipc_transport::{
+    self, BoundedBuffer, FrameError, FrameLimits, MAX_FRAME_BYTES, Protocol,
+};
 use crate::sanitize::{sanitized_detail, single_line};
 use crate::{ErrorCode, ResolvedMedia};
 
-const MAGIC: &[u8; 8] = b"DF-AIIPC";
-const VERSION: u16 = 1;
-const HEADER_BYTES: usize = 18;
+const PROTOCOL: Protocol = Protocol {
+    magic: *b"DF-AIIPC",
+    version: 1,
+};
 const DEFAULT_FRAME_BYTES: usize = 64 << 20;
-const MAX_FRAME_BYTES: usize = 256 << 20;
 const MAX_METADATA_BYTES: usize = 1 << 20;
-const IO_CHUNK_BYTES: usize = 16 << 10;
 
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -179,30 +184,16 @@ impl ArrowIpcBackend {
         frame: &[u8],
         cancel: &CancellationToken,
     ) -> IpcResult<Vec<u8>> {
-        let exchange = async {
-            let mut socket = connect
-                .await
-                .map_err(|error| transport_error(error.kind(), "connect"))?;
-            for bytes in [
-                Header::encode(metadata.len(), frame.len()).as_slice(),
-                metadata,
-                frame,
-            ] {
-                socket
-                    .write_all(bytes)
-                    .await
-                    .map_err(|error| transport_error(error.kind(), "write request"))?;
-            }
-
-            let mut header = [0; HEADER_BYTES];
-            socket
-                .read_exact(&mut header)
-                .await
-                .map_err(|error| transport_error(error.kind(), "read response header"))?;
-            let length = Header::decode_response(header, self.config.max_frame_bytes)?;
-            read_frame(&mut socket, length).await
-        };
-
+        let exchange = PROTOCOL.exchange(
+            connect,
+            metadata,
+            frame,
+            FrameLimits {
+                metadata: 0,
+                payload: self.config.max_frame_bytes,
+                allow_empty_payload: false,
+            },
+        );
         // The exchange owns the socket. Exiting the select drops it before returning.
         tokio::select! {
             biased;
@@ -210,7 +201,10 @@ impl ArrowIpcBackend {
             () = tokio::time::sleep(self.config.request_timeout) => {
                 Err(transient("Arrow IPC request timed out"))
             }
-            response = exchange => response,
+            response = exchange => response.map(|frame| frame.payload).map_err(|error| match error {
+                FrameError::Protocol(message) => permanent(message),
+                FrameError::Io(kind, operation) => transport_error(kind, operation),
+            }),
         }
     }
 }
@@ -503,102 +497,12 @@ fn consume(remaining: &mut usize, bytes: usize) -> IpcResult<()> {
 }
 
 fn encode_batch(batch: &RecordBatch, limit: usize) -> IpcResult<Vec<u8>> {
-    let mut frame = BoundedBuffer::new(limit);
-    let result = (|| {
-        let mut writer = StreamWriter::try_new(&mut frame, &batch.schema())?;
-        writer.write(batch)?;
-        writer.finish()
-    })();
-    result.map_err(|_| {
-        permanent("could not encode Arrow IPC batch within its frame byte limit")
-    })?;
-    Ok(frame.bytes)
-}
-
-struct BoundedBuffer {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl BoundedBuffer {
-    fn new(limit: usize) -> Self {
-        Self {
-            bytes: Vec::new(),
-            limit,
-        }
-    }
-}
-
-impl Write for BoundedBuffer {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let start = self.bytes.len();
-        if bytes.len() > self.limit - start {
-            return Err(io::Error::other("Arrow IPC frame byte limit exceeded"));
-        }
-        let capacity = self.bytes.capacity();
-        let end = start + bytes.len();
-        if end > capacity {
-            let target = end.max(capacity * 2).min(self.limit);
-            self.bytes.try_reserve_exact(target - start).map_err(|_| {
-                io::Error::other("could not allocate Arrow IPC frame buffer")
-            })?;
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-struct Header;
-
-impl Header {
-    fn encode(metadata_length: usize, frame_length: usize) -> [u8; HEADER_BYTES] {
-        let mut bytes = [0; HEADER_BYTES];
-        bytes[..8].copy_from_slice(MAGIC);
-        bytes[8..10].copy_from_slice(&VERSION.to_be_bytes());
-        bytes[10..14].copy_from_slice(&(metadata_length as u32).to_be_bytes());
-        bytes[14..18].copy_from_slice(&(frame_length as u32).to_be_bytes());
-        bytes
-    }
-
-    fn decode_response(bytes: [u8; HEADER_BYTES], limit: usize) -> IpcResult<usize> {
-        if &bytes[..8] != MAGIC {
-            return Err(permanent("invalid Arrow IPC response magic"));
-        }
-        if u16::from_be_bytes(bytes[8..10].try_into().unwrap()) != VERSION {
-            return Err(permanent("unsupported Arrow IPC response version"));
-        }
-        if bytes[10..14] != [0; 4] {
-            return Err(permanent("Arrow IPC response must omit metadata"));
-        }
-        let length = u32::from_be_bytes(bytes[14..18].try_into().unwrap()) as usize;
-        if length == 0 || length > limit {
-            return Err(permanent("invalid Arrow IPC response frame length"));
-        }
-        Ok(length)
-    }
-}
-
-async fn read_frame(socket: &mut UnixStream, length: usize) -> IpcResult<Vec<u8>> {
-    let mut frame = BoundedBuffer::new(length);
-    let mut chunk = Box::new([0; IO_CHUNK_BYTES]);
-    while frame.bytes.len() < length {
-        let size = (length - frame.bytes.len()).min(chunk.len());
-        let count = socket
-            .read(&mut chunk[..size])
-            .await
-            .map_err(|error| transport_error(error.kind(), "read response frame"))?;
-        if count == 0 {
-            return Err(permanent("truncated Arrow IPC response frame"));
-        }
-        frame
-            .write_all(&chunk[..count])
-            .map_err(|_| permanent("could not buffer the Arrow IPC response frame"))?;
-    }
-    Ok(frame.bytes)
+    ipc_transport::encode_batch(batch, limit)
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            permanent("could not encode Arrow IPC batch within its frame byte limit")
+        })
 }
 
 fn transport_error(kind: io::ErrorKind, operation: &str) -> LlmBackendError {
@@ -638,7 +542,7 @@ fn decode_response<T>(
     socket_path: &Path,
     mut output: impl FnMut(&ResponseColumns<'_>, usize) -> IpcResult<T>,
 ) -> IpcResult<LlmBatchResponse<T>> {
-    validate_ipc_frame(frame, row_count)?;
+    ipc_transport::validate_ipc_frame(frame, row_count).map_err(permanent)?;
     let reader = StreamReader::try_new(Cursor::new(frame), None)
         .map_err(|_| permanent("invalid Arrow IPC response schema"))?;
     if reader.schema().fields() != response_schema(dimension).fields() {
@@ -684,51 +588,6 @@ fn decode_response<T>(
         .map(|row| row.ok_or_else(|| permanent("missing Arrow IPC response row_id")))
         .collect::<IpcResult<_>>()?;
     Ok(LlmBatchResponse { outputs, usage })
-}
-
-// Validate nested lengths before StreamReader allocates from IPC metadata.
-// Version 1 uses the continuation marker and EOS, with no compression or dictionaries.
-fn validate_ipc_frame(mut frame: &[u8], row_count: usize) -> IpcResult<()> {
-    let invalid = || permanent("invalid Arrow IPC response stream framing");
-    let mut seen_schema = false;
-    let mut rows_left = row_count;
-    loop {
-        let (prefix, rest) = frame.split_first_chunk::<8>().ok_or_else(invalid)?;
-        if prefix[..4] != [0xff; 4] {
-            return Err(invalid());
-        }
-        let length = u32::from_le_bytes(prefix[4..].try_into().unwrap()) as usize;
-        if length == 0 {
-            return if seen_schema && rest.is_empty() {
-                Ok(())
-            } else {
-                Err(invalid())
-            };
-        }
-        let (metadata, rest) = rest.split_at_checked(length).ok_or_else(invalid)?;
-        let message = root_as_message(metadata).map_err(|_| invalid())?;
-        let body_length = usize::try_from(message.bodyLength()).map_err(|_| invalid())?;
-        let (body, rest) = rest.split_at_checked(body_length).ok_or_else(invalid)?;
-        match message.header_type() {
-            MessageHeader::Schema if !seen_schema && body.is_empty() => {
-                seen_schema = true
-            }
-            MessageHeader::RecordBatch if seen_schema => {
-                let batch = message.header_as_record_batch().ok_or_else(invalid)?;
-                if batch.compression().is_some() {
-                    return Err(permanent(
-                        "compressed Arrow IPC response batches are unsupported",
-                    ));
-                }
-                let rows = usize::try_from(batch.length()).map_err(|_| invalid())?;
-                rows_left = rows_left
-                    .checked_sub(rows)
-                    .ok_or_else(|| permanent("too many Arrow IPC response rows"))?;
-            }
-            _ => return Err(invalid()),
-        }
-        frame = rest;
-    }
 }
 
 struct ResponseColumns<'a> {
@@ -1134,22 +993,22 @@ mod tests {
     #[tokio::test]
     async fn validates_header_before_payload_and_rejects_truncated_response() {
         let backend = backend();
-        let mut magic = Header::encode(0, 1);
+        let mut magic = PROTOCOL.header(0, 1);
         magic[0] ^= 1;
-        let mut version = Header::encode(0, 1);
+        let mut version = PROTOCOL.header(0, 1);
         version[9] ^= 1;
         for (reply, truncate, expected) in [
             (magic.as_slice(), false, "magic"),
             (version.as_slice(), false, "version"),
-            (&Header::encode(1, 1), false, "metadata"),
-            (&Header::encode(0, 0), false, "length"),
+            (&PROTOCOL.header(1, 1), false, "metadata"),
+            (&PROTOCOL.header(0, 0), false, "length"),
             (
-                &Header::encode(0, backend.config.max_frame_bytes + 1),
+                &PROTOCOL.header(0, backend.config.max_frame_bytes + 1),
                 false,
                 "length",
             ),
-            (&Header::encode(0, 4)[..12], true, "truncated"),
-            (&Header::encode(0, 4), true, "truncated"),
+            (&PROTOCOL.header(0, 4)[..12], true, "truncated"),
+            (&PROTOCOL.header(0, 4), true, "truncated"),
         ] {
             let (client, mut peer) = UnixStream::pair().unwrap();
             let cancel = CancellationToken::new();
@@ -1158,7 +1017,7 @@ mod tests {
                 async {
                     let mut request = [0; HEADER_BYTES + 3];
                     peer.read_exact(&mut request).await.unwrap();
-                    assert_eq!(&request[..HEADER_BYTES], &Header::encode(2, 1));
+                    assert_eq!(&request[..HEADER_BYTES], &PROTOCOL.header(2, 1));
                     assert_eq!(&request[HEADER_BYTES..], b"{}x");
                     peer.write_all(reply).await.unwrap();
                     if truncate {
@@ -1234,7 +1093,7 @@ mod tests {
                 pin!(backend.exchange(ready(Ok(socket)), b"{}", b"x", &cancel));
             let reply = async {
                 peer.read_exact(&mut [0; HEADER_BYTES + 3]).await.unwrap();
-                peer.write_all(&Header::encode(0, 8)).await.unwrap();
+                peer.write_all(&PROTOCOL.header(0, 8)).await.unwrap();
                 peer.write_all(b"partial").await.unwrap();
             };
             tokio::select! {

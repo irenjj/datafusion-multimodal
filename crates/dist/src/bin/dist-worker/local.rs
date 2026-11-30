@@ -132,6 +132,10 @@ fn retry(
     error: DataFusionError,
 ) -> Result<()> {
     let retryable = !matches!(error, DataFusionError::Plan(_));
+    #[cfg(feature = "business-udf")]
+    let retryable = retryable
+        && datafusion_dist::business_udf::worker_error_code(&error)
+            != Some("BUSINESS_UDF_PERMANENT");
     match queue.report_failure(token, retryable, error.to_string()) {
         Ok(()) | Err(LeaseError::LeaseExpired | LeaseError::StaleAttempt) => {
             if queue.state(token.split_id)? == SplitState::Failed {
@@ -180,6 +184,7 @@ mod tests {
         let output = directory.path().join("output");
         let job = StageJob::plan(PlanningOptions {
             sql: "SELECT id FROM t".into(),
+            input_dialect: Default::default(),
             tables: vec![format!("t={}", input.display())],
             stage_tables: vec![],
             stage_dlq_tables: vec![],

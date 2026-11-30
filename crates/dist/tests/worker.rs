@@ -24,6 +24,10 @@ mod ai;
 #[path = "worker/lake.rs"]
 mod lake;
 
+#[cfg(feature = "lake")]
+#[path = "worker/semantic.rs"]
+mod semantic;
+
 #[path = "worker/serve.rs"]
 mod serve;
 
@@ -35,6 +39,9 @@ mod dag;
 
 #[path = "worker/gc.rs"]
 mod gc;
+
+#[path = "worker/expressions.rs"]
+mod expressions;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -77,6 +84,7 @@ fn input_files(path: &Path) -> Result<()> {
 #[test]
 fn lake_commands_require_the_lake_feature() -> Result<()> {
     for args in [
+        vec!["semantic-search"],
         vec![
             "plan",
             "--out",

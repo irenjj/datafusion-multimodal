@@ -128,7 +128,17 @@ impl LanceReadOnlyTable {
             .map_err(|e| plan_datafusion_err!("Cannot open Lance snapshot: {e}"))?;
         let raw = Schema::from(dataset.schema());
         let (schema, blobs) = lake_schema(&dataset, &raw)?;
-        let vector_indices = validate_indices(&dataset, &raw, options).await?;
+        let validated =
+            validate_indices(&dataset, &raw, &options.required_indices).await?;
+        let vector_indices = options
+            .required_indices
+            .iter()
+            .zip(validated)
+            .filter_map(|(spec, name)| match spec {
+                RequiredIndexSpec::Vector { column, .. } => Some((column.clone(), name)),
+                _ => None,
+            })
+            .collect();
 
         Ok(Self {
             dataset: Arc::new(dataset),
@@ -295,10 +305,7 @@ impl TableProvider for LanceReadOnlyTable {
     ) -> Result<Vec<TableProviderFilterPushDown>> {
         filters
             .iter()
-            .map(|expr| {
-                filter::normalize(expr, &self.schema)?;
-                Ok(TableProviderFilterPushDown::Exact)
-            })
+            .map(|expr| filter::pushdown(filter::normalize_scan(expr, &self.schema)))
             .collect()
     }
 
@@ -311,7 +318,7 @@ impl TableProvider for LanceReadOnlyTable {
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let filters = filters
             .iter()
-            .map(|expr| filter::normalize(expr, &self.schema))
+            .map(|expr| filter::normalize_scan(expr, &self.schema))
             .collect::<Result<Vec<_>>>()?;
         let scan = self.local_scan(conjunction(filters));
         let files = if limit == Some(0) {
@@ -405,6 +412,16 @@ impl LanceScan {
         })
     }
 
+    pub(crate) async fn pinned_dataset(&self) -> Result<Arc<Dataset>> {
+        Ok(Arc::clone(
+            &self
+                .handle
+                .get_or_open(|runtime| self.open_snapshot(runtime))
+                .await?
+                .dataset,
+        ))
+    }
+
     pub(crate) async fn open(
         self,
         payload: LakeSplitPayload,
@@ -449,7 +466,7 @@ impl LanceScan {
         );
         let mut columns: BTreeSet<_> =
             schema.fields().iter().map(|f| f.name().as_str()).collect();
-        if row_ranges.is_some() && columns.remove(ROW_ID) {
+        if columns.remove(ROW_ID) {
             scanner.with_row_id();
         }
         scanner
@@ -772,20 +789,20 @@ pub(crate) fn manifest_identity(manifest: &Manifest) -> String {
     hex::encode(hash.finalize())
 }
 
-async fn validate_indices(
+pub(crate) async fn validate_indices(
     dataset: &Dataset,
     schema: &Schema,
-    options: &LakeTableOptions,
-) -> Result<HashMap<String, String>> {
-    let mut vector_indices = HashMap::new();
-    if options.required_indices.is_empty() {
-        return Ok(vector_indices);
+    required_indices: &[RequiredIndexSpec],
+) -> Result<Vec<String>> {
+    let mut validated = Vec::with_capacity(required_indices.len());
+    if required_indices.is_empty() {
+        return Ok(validated);
     }
     let indices = dataset
         .load_indices()
         .await
         .map_err(|err| plan_datafusion_err!("Cannot load Lance index metadata: {err}"))?;
-    for required in &options.required_indices {
+    for required in required_indices {
         let column = required.column();
         let field = schema.field_with_name(column).map_err(|_| {
             plan_datafusion_err!("Lance index column {column:?} does not exist")
@@ -856,8 +873,8 @@ async fn validate_indices(
                             );
                         }
                     }
-                    vector_indices.insert(column.to_owned(), name.to_owned());
                 }
+                validated.push(name.to_owned());
                 ready = true;
                 break;
             }
@@ -869,5 +886,5 @@ async fn validate_indices(
             );
         }
     }
-    Ok(vector_indices)
+    Ok(validated)
 }

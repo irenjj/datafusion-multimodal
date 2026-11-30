@@ -47,7 +47,7 @@ The `df.lake.scan` v1 template records the pinned snapshot and scan options. Cre
 
 The bindings supply the pinned Paimon revision's `s3.*` FileIO properties. A loopback MinIO endpoint uses `path_style=true` and requires `allow_http=true` for plain HTTP. Without an endpoint, FileIO receives `https://s3.amazonaws.com` so OpenDAL cannot substitute an unchecked `AWS_ENDPOINT_URL`. Without a region, OpenDAL uses `AWS_REGION` or `AWS_DEFAULT_REGION`. The `paimon_s3` loopback test replays a pinned S3 snapshot in a fresh session and backfills two partitions while checking the original Parquet and blob sizes and ETags. AWS S3 HTTPS, virtual-hosted addressing and temporary session tokens are outside that fixture's coverage.
 
-The providers accept comparisons between a top-level scalar column and a typed literal, `IN`, `IS NULL`, `IS NOT NULL`, `AND`, `OR` and `NOT`. Both engines support comparisons on booleans, signed integers, strings and Arrow `Date32`. Lance also accepts unsigned integers and floats. Unsupported expressions presented to either `supports_filters_pushdown` or `scan` return `NotImplemented`. For strict admission before planning, callers pass the complete predicate list to `validate_prefilter`. DataFusion's optimizer handles volatile and subquery predicates above provider scans and can be configured to skip failed optimization rules.
+Ordinary Lance and Paimon table scans classify predicates individually. They accept typed scalar comparisons and `IN`, scalar null tests, boolean columns and literals, and `AND`, `OR` and `NOT` over supported operands. Both engines accept comparisons on booleans, signed integers, strings and Arrow `Date32`. Lance also accepts unsigned integers. Floating-point comparisons and patterns such as `LIKE` stay with DataFusion. An unsupported branch leaves its enclosing `OR` or `NOT` expression with DataFusion. DataFusion can still push down supported top-level conjuncts independently. DataFusion keeps the columns needed for residual filters and evaluates those filters before applying the query limit. Direct calls to `scan` must provide only supported filters. ANN prefilters and `validate_prefilter` retain the strict scalar contract and require the complete prefilter to translate.
 
 Lance applies predicates in the fragment scanner. Paimon pushes predicates into split planning and reading, and applies a row filter before returning a batch if the native reader only guarantees pruning. Limits cross splits through a single file group when supplied to `scan`. A Paimon native limit is applied when it can run after exact filtering. Projection reads output columns and any scalar columns needed for filtering.
 
@@ -108,6 +108,57 @@ The UDTFs require literal `Expr` arguments at `TableFunctionImpl::call_with_args
 
 Each route retrieves up to `k` indexed candidates. Fusion uses one-based ranks and `Float64` arithmetic, orders equal fused scores by ascending row key and returns `_score` as non-null `Float32`. The read plan fetches projected columns for the fused row ranges, restores fusion order and errors if a fused row key is missing. The exact vector oracles use single-partition IVF-flat indexes. Recall on approximate indexes depends on the engine and index configuration.
 
+### Indexed retrieval in the worker DAG
+
+Use a Lance binding with `dist-worker plan-dag` or the Ray SDK's `run_dag`. An optional
+`#version=N` suffix pins an explicit dataset version. Without a suffix, planning opens
+the latest snapshot once. Workers reopen that exact version using their local storage
+configuration and check the manifest and selected index IDs. The following examples
+assume a Lance dataset with `embedding`, `caption`, `camera` and `id` columns.
+
+```bash
+dist-worker plan-dag --lance-table 'items=/shared/items.lance#version=4' \
+  --sql "SELECT id, _distance, _score FROM vector_search('items','embedding','[1,0]',10,'camera = ''front''',0.32)" \
+  --workers 4 --output-root /shared/run/ --out search-job.json
+```
+
+```sql
+SELECT id, camera, _distance, _score FROM hybrid_search(
+  'items', 'embedding', '[1,0]', 'caption', 'rain storm',
+  10, 60, 1.0, 2.0, 'camera = ''front'''
+);
+```
+
+The worker accepts a fully covered Lance Float32 IVF-Flat index with L2, cosine or dot
+distance. It probes every IVF partition in the selected segments. Hybrid retrieval
+also requires a fully covered single-column row-level BM25 index. It uses plain Match
+terms and scores against the snapshot's entire indexed corpus before restricting hit
+eligibility. The worker rejects incomplete or overlapping segment coverage and data
+overlays that change either indexed column. Paimon retrieval uses the library's local API. Use the DAG entry point for
+distributed Lance retrieval.
+
+Both functions accept a literal scalar `filter_sql` with the comparisons, `IN`,
+null tests and boolean composition supported by Lance. The worker applies it inside
+each shard before either arm takes its top `k`. An outer `WHERE` filters the fused
+result. `vector_search` accepts optional fifth and sixth positional arguments
+`filter_sql` and inclusive `max_distance`. Use SQL NULL to skip the filter when
+supplying a threshold. The bound is rounded to Float32. Use `k` between 1 and
+10,000. The prefilter text has a 64 KiB limit and the encoded search has a 1 MiB
+limit. Candidate tasks use up to 64 disjoint fragment groups. The BM25 arm
+can read beyond its local top `k` to resolve a score tie at the cutoff. It fails if
+the cutoff tie is still open after 100,001 hits in one shard.
+
+The merge deduplicates by row ID in the pinned snapshot and takes a global top `k`
+per arm before applying weighted RRF. Equal raw arm scores and equal Float64 fused
+scores use ascending snapshot row ID. As in the library UDTF, `_score` is the
+Float32 result of summing `weight / (rrf_k + rank)` for the arms that return the row,
+with one-based ranks. The worker UDTFs also add nullable Float32 `_distance`
+containing Lance's raw vector-arm distance, ordered ascending. L2 is squared
+Euclidean distance, cosine is `1 - cosine_similarity` and dot is `1 - dot_product`.
+Rows outside the vector arm's global top `k` carry NULL distance. The merge late-reads
+projected source fields from the same snapshot. Use source resource keys to join
+identities across datasets or snapshots.
+
 ## Distributed Parquet worker
 
 Use an output root dedicated to a job. On restart reuse its SQL, input inventory and `--row-key` (`--df.split_row_key`). The worker supports filesystem paths by default. Enable `--features s3` for `s3://bucket/key` URLs. End an S3 input prefix with `/` to read multiple files. Paths must be accessible to every worker, for example on a shared filesystem. Use the runtime `AWS_*` environment for S3. Enable `--features ai` for the mock backend. Enable `--features ai-http` to select `DF_DIST_LLM_BACKEND=openai`. `DF_DIST_LLM_PROVIDER` selects the provider name, and `OPENAI_BASE_URL`, `OPENAI_API_KEY` and optional `OPENAI_CA_CERT_FILE` configure the HTTP backend at runtime. Set `OPENAI_CA_CERT_FILE` to a PEM file on the planner and workers when the endpoint uses a custom CA.
@@ -158,7 +209,11 @@ The input is one JSON object mapping environment names to strings. Include the w
 
 The driver puts the environment object into Ray's object store before planning. Actors and tasks receive a tuple containing its reference and pass the values to their child processes through the environment. Keep credentials out of the job submission runtime environment because Ray's agent can log it at INFO level. The driver discards raw daemon stderr and redacts configured values in reported errors. Stage jobs carry plans and store locations. In-memory-only credential handling requires Ray's object store and any spill or fallback storage to be memory-backed.
 
+For a job with an S3 Paimon input, the Ray environment payload excludes AWS settings. Provide them in the process environment on the coordinator and on each eligible worker node. The worker's local settings also serve other S3 inputs and outputs in that job.
+
 For a shared worker binary, pass its local path or command name. With `--worker s3://bucket/key`, the coordinator and each actor download the executable once using boto3 first and the AWS CLI as a fallback. The binary must run on both the coordinator and worker nodes. Actor mode is the default. `--pool-size` defaults to `--concurrency` and caps the number of one-CPU actors. Use `--execution-mode task` to run the stateless worker CLI per attempt, including compatibility with binaries built before `serve`.
+
+Use `--scheduling-strategy SPREAD` or `scheduling_strategy="SPREAD"` in the SDK to prefer Ray placement across nodes. This applies to worker actors and stateless tasks, including DAG execution. Omitting the setting uses Ray's default strategy. Verify placement with the job's finished tasks and their GCS node IDs.
 
 Each actor runs one split at a time in a resident `dist-worker serve` process. The daemon loads the stage once and reuses its runtime, object stores, and HTTP connection pools. A dedicated Tokio reactor thread keeps the clients active while the protocol thread waits on stdin. The coordinator uses a separate local daemon for the entire job's commits and finalization. On lease expiry the driver ignores the old receipt, revokes the attempt, and retries with the next attempt ID. Revocation kills and reaps a stuck daemon before reusing its slot. A replacement daemon loads the job again using the actor's existing executable. On Linux the daemon also receives a kill signal if its actor process dies.
 
@@ -198,6 +253,8 @@ GC rejects local symlink escapes for winner and candidate paths. Keep the filesy
 
 Add `crates/dist/python` to `PYTHONPATH` to use the SDK. `run_stage()` launches the Ray driver with the current Python interpreter and worker environment. It returns the metrics and winner paths from finalization. `StageResult.load()` accepts the same root as `query-stage`, and `StageResult.from_manifest()` accepts a specific manifest file or S3 object. Install `boto3` to load an S3 manifest. The result exposes only the selected paths, with absolute local paths or S3 URIs in split ID order. Storage engines open those paths directly.
 
+JSON decode failures report the source, location, byte length, and parser position when available. A complete invalid driver reply or manifest object fails immediately. Manifest GETs retry a bounded number of times for typed transport interruptions, truncated bodies, or temporary service responses. A retry after receiving an ETag is conditional on that ETag.
+
 ```python
 from stage_sdk import StageResult, run_stage
 
@@ -217,8 +274,8 @@ Pass `execution_mode`, `pool_size`, `max_global_inflight`, and `splits_per_minut
 ### Portable DAG worker and Ray
 
 Use one fresh output root per invocation and make the input and output stores
-available to every worker. Paimon table bindings require a shared local path or
-file URI. The coordinator and worker processes reconstruct S3 and Lake runtime
+available to every worker. Paimon table bindings accept shared paths and S3 URIs.
+The coordinator and worker processes reconstruct S3 and Lake runtime
 bindings from their environment. Job files carry store origins and pinned scan
 assignments.
 
@@ -282,13 +339,45 @@ DIST_WORKER_DAG_E2E=/absolute/path/dist-worker \
   python3.10 -B -m unittest discover -s crates/dist/python -p test_dag.py -v
 ```
 
+### Window, union and non-equi join DAGs
+
+Partitioned windows colocate matching window keys and sort within each output
+partition. A window without partition keys uses one input partition. Window
+frames, ties and NULL placement follow DataFusion. Supply a tie-breaker to
+make row numbering deterministic when the window's order keys can tie.
+
+`UNION ALL` retains the multiplicity of every input. `UNION DISTINCT` uses
+an aggregate across all inputs. The worker can also interleave children
+that share a hash layout.
+
+A non-equi nested-loop join checks both committed input manifests before
+reading their Arrow IPC payloads. Each join permits up to 1,048,576 total
+input rows, 128 MiB of total IPC payload and 16,777,216 candidate row pairs.
+The candidate limit applies before evaluating the predicate or a downstream
+`LIMIT`. Each task also caps decoded Arrow input and output at 128 MiB per
+stream. These limits describe row counts and stream sizes.
+
+Each task that probes a partition independently can broadcast the build
+if the join does not emit deferred build rows and there are 2 to 64 probe
+partitions. The build can have up to 32,768 rows and 8 MiB of IPC payload
+and decoded Arrow data per task. One pass over the probe tasks can read
+up to 128 MiB of build IPC. Otherwise the join gathers both
+inputs, with only task 0 emitting rows when the layout reserved probe slots.
+Each attempt opens the same committed inputs and runs a fresh DataFusion
+join with a single probe partition.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --all-features \
+  --test shuffle_dag -E 'test(relations::)'
+```
+
 ### Lake stage bindings
 
-Build `dist-worker` with `--features lake` to plan Lance and Paimon scans. Add `s3` for `s3://bucket/dataset.lance` and `ai-http` for HTTP inference. Use repeatable `--lance-table name=PATH_OR_URI` or `--paimon-table name=PATH_OR_URI` with `plan` or `run-local`. The Ray driver accepts both flags. For a daemon, send `plan` with an `options` object containing `sql`, optional `output_root` and `sink.row_key`, and any binding arrays `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, `paimon_tables`. Pass the returned stage job to `load_job` or write it as the stateless worker's job file.
+Build `dist-worker` with `--features lake` to plan Lance and Paimon scans. Add `s3` for S3 tables and `ai-http` for HTTP inference. Use repeatable `--lance-table name=PATH_OR_URI` or `--paimon-table name=PATH_OR_URI` with `plan`, `plan-dag`, or `run-local`. The Ray driver accepts both flags. For a daemon, send `plan` with an `options` object containing `sql`, optional `output_root` and `sink.row_key`, and any binding arrays `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, `paimon_tables`. Pass the returned stage job to `load_job` or write it as the stateless worker's job file.
 
 The Lance planner records S3 bucket origins. Workers rebuild the bucket bindings from the AWS environment before opening the recorded snapshot. Scans emit Blob references. Vision inference resolves those references through `LakeMediaResolver` when it needs the payload.
 
-Paimon bindings support local paths and `file://` URIs that every worker can read. The Lake scan template and split payload carry the table path, snapshot and schema identity in the existing stage-job format. Each worker opens its assigned splits using its local Lake runtime. Dist rejects remote Paimon bindings before opening storage. The pinned Paimon build enables filesystem and memory FileIO, and Lake's path opener constructs its own FileIO without a credential provider.
+Paimon bindings accept local paths, `file://` URIs, and credential-free `s3://bucket/table` URIs. The Lake scan template and split payload carry the table path, snapshot and schema identity. The planner pins the current snapshot and the worker reopens that snapshot using its own FileIO. For S3, each process reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and an optional `AWS_SESSION_TOKEN`. Endpoint precedence is `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, then `AWS_ENDPOINT`. Region precedence is `AWS_REGION`, then `AWS_DEFAULT_REGION`. Path-style is the default. Set `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true` for virtual-hosted addressing. An HTTP endpoint requires `AWS_ALLOW_HTTP=true`.
 
 ### Lance backfill
 
@@ -647,6 +736,14 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-ai --features sessio
 - `image_grid` caps the canvas at 64 Mi pixels.
 - Coalescing requires route and object path agreement or a proven store alias on the same path. If `Arc::ptr_eq` cannot establish store equivalence the references are resolved individually.
 
+## Business UDF
+
+Run the Dist all-features gate and the Arrow IPC gate. The local business
+sidecar harness checks pinned code and signatures, typed results and NULLs,
+byte limits, disconnect cancellation and process reuse. Use an actual
+`dist-worker` built with `business-udf,lake` for the SDK and Lance fixture
+replay. See the [business sidecar setup and replay](../crates/ai/python/BUSINESS_UDF.md).
+
 ## Evidence
 
 Start from a clean checkout with Bash, Git, GNU coreutils and `jq` on PATH. Store evidence outside the checkout. Use a separate lane name per command and a fresh output directory for a rerun.
@@ -677,6 +774,61 @@ jq -r '.artifacts[] | "\(.sha256)  \(.path)"' "ai-contract-$revision.json" | sha
 
 A failed command leaves its log and returns its exit code. A moved revision or an unexpected dirty tree prevents publication of a manifest. `--allow-dirty` marks local diagnostic evidence `source_dirty: true` if edits are present.
 
+## Candidate-constrained Lance recall
+
+Build `dist-worker` with `--features lake,s3`. Call `dist-worker semantic-search`
+with a single `df-lance-candidate-search-v1` JSON request on stdin. The command
+writes one JSON receipt after all lanes finish and the candidate Parquet object
+set is revalidated.
+
+```json
+{
+  "protocol": "df-lance-candidate-search-v1",
+  "dataset": "/fixture/frames.lance",
+  "lance_version": 1,
+  "candidate_parquet_uri": "/fixture/candidates/",
+  "candidate_row_count": 3,
+  "max_metadata_rows": 10000,
+  "queries": [
+    {
+      "vector": [1, 0, 0],
+      "top_k": 10,
+      "camera_types": [1],
+      "max_distance": 0.5
+    }
+  ]
+}
+```
+
+Use local paths or S3 URIs with process-local object store settings. Supply a
+task-owned Parquet directory containing `trip_id` (Int64), `month` (Utf8),
+`start_trip_ts_sec` (Int64) and `end_trip_ts_sec` (Int64), in that order. Time
+ranges include both endpoints. Omit `lance_version` to pin latest once for the
+whole request. Use a positive `max_metadata_rows` to fail the whole command
+when the scanner emits more metadata rows than allowed. Lance can read ahead
+in storage pages, so this is a logical row budget.
+
+The receipt identifies the dataset, pinned manifest path/version and the
+candidate object set. Intervals are merged by trip and month without expanding
+them into seconds. The scanner projects frame metadata with a month gate.
+It fetches embeddings by pinned Lance row ID in batches of up to 4,096 rows
+after exact trip, month, time and camera eligibility checks. It uses the
+Lance Dot kernel on fixed-size Float16 or Float32 embeddings, with the query
+cast to the stored element type. Each of 1–8 lanes returns up to its Top-K
+distinct PKs in ascending raw distance, then ascending PK. Returned rows
+include source bag identity, camera and frame timestamps. The receipt reports
+logical metadata rows, vector rows/batches, and per-lane hits. Space scales
+with the number of candidate ranges and the sum of lane Top-K bounds.
+
+This command works on unindexed Lance snapshots. It has no Bloom stage,
+approximate index or fragment-local truncation. It is a separate entry point
+from the indexed retrieval table functions.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist \
+  --features lake,s3 --test worker -E 'test(semantic::)'
+```
+
 ## Shuffle and local DAG
 
 Run the generated-fixture suite with each feature combination.
@@ -686,6 +838,39 @@ cargo nextest run --locked --cargo-profile ci -p datafusion-dist --test shuffle_
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --features ai --test shuffle_dag
 cargo nextest run --locked --cargo-profile ci -p datafusion-dist --all-features --test shuffle_dag
 ```
+
+### SQL input dialect
+
+Pass `input_dialect="spark"` or `input_dialect="starrocks"` to `run_stage`,
+`run_dag` or `replay_dlq` in the Python SDK. The worker SQL commands accept the
+same values through `--input-dialect`. Omit the argument or pass `ansi` to use
+the existing DataFusion parser. It uses ANSI string quoting (`'O''Brien'`)
+and accepts DataFusion array literals such as `[1, 2]`.
+
+The Spark and StarRocks modes accept backtick identifiers and backslash-escaped
+ordinary strings (`'O\'Brien'`). Double quotes delimit ordinary strings in those
+modes. Spark unescapes doubled backticks within a name. StarRocks removes those
+backticks. The parser passes literal values and `CAST` expressions to DataFusion's
+planner. Its types and cast execution rules apply. Spark `ARRAY(...)` is
+accepted alongside bracket literals. The Spark mode uses the default Spark
+ordinary string escape rules. Spark raw strings and per-session Spark parser
+settings are outside this input surface.
+
+The worker uses DataFusion's array length and extrema, Map and Struct field
+access, and `cosine_distance`. Cosine distance is NULL for equal-width vectors
+with a zero norm, including two empty vectors, or a NULL vector or element.
+Unequal widths are an execution error. In Spark mode, `arrays_overlap` returns
+true on a shared non-NULL element, false for an empty input paired with a
+non-NULL array, and NULL for a miss between nonempty arrays containing a NULL
+element. A NULL input array returns NULL. Spark `array_contains` returns NULL
+for a NULL input or for a miss when an array element is NULL. StarRocks mode
+matches NULL elements to one another and returns false for a miss, while a
+NULL array still yields NULL. The worker encodes the input-specific predicates
+as versioned physical expressions.
+
+A `LEFT SEMI JOIN` exposes left-side columns to the surrounding query. Put a
+right-side condition in `ON` or in an explicitly filtered right-side subquery.
+Column resolution rejects an out-of-scope reference in `WHERE`.
 
 ### Segmented shuffle
 

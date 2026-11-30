@@ -11,6 +11,9 @@ mod dag;
 #[path = "shuffle_dag/integration.rs"]
 mod integration;
 
+#[path = "shuffle_dag/relations.rs"]
+mod relations;
+
 #[path = "shuffle_dag/store.rs"]
 mod store;
 

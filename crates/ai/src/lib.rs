@@ -10,6 +10,9 @@ use datafusion_common::{Result, plan_err};
 use serde::{Deserialize, Serialize};
 
 mod checkpoint;
+#[cfg(feature = "ipc-transport")]
+#[doc(hidden)]
+pub mod ipc_transport;
 #[cfg(feature = "runtime")]
 pub mod llm;
 mod media;

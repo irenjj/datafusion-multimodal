@@ -35,15 +35,27 @@ _AWS_ENV = {
     "AWS_ALLOW_HTTP", "AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "AWS_COPY_IF_NOT_EXISTS",
     "AWS_REGION", "AWS_DEFAULT_REGION", "AWS_BUCKET",
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
+    "AWS_TOKEN",
     "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_CONTAINER_AUTHORIZATION_TOKEN",
     "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
 }
 _WORKER_ENV = _AWS_ENV | {
-    "DF_DIST_S3_CREATE_COPY_MAX_BYTES",
+    "DF_DIST_S3_CREATE_COPY_MAX_BYTES", "DF_DIST_BUSINESS_UDF_CONFIG",
     "OPENAI_BASE_URL", "OPENAI_API_KEY", "OPENAI_CA_CERT_FILE", "OPENAI_CA_CERT_PEM",
     "DF_DIST_LLM_PROVIDERS", "DF_DIST_LLM_PROVIDER", "DF_DIST_LLM_BACKEND",
 }
 _TABLE_FLAGS = ("--table", "--stage-table", "--stage-dlq-table", "--lance-table", "--paimon-table")
+_INPUT_DIALECTS = ("ansi", "spark", "starrocks")
+_URL_LEADING_CONTROLS = "".join(map(chr, range(33)))
+_URL_EMBEDDED_CONTROLS = str.maketrans("", "", "\t\r\n")
+
+
+def _input_dialect_args(input_dialect):
+    if input_dialect is None:
+        return ()
+    if input_dialect not in _INPUT_DIALECTS:
+        raise ValueError("input_dialect must be ansi, spark, or starrocks")
+    return ("--input-dialect", input_dialect)
 
 
 @dataclass(frozen=True)
@@ -126,6 +138,8 @@ def drive(worker, executor_factory, *, timeout=60.0, concurrency=4,
             )
 
     def retry(attempt, error):
+        if getattr(error, "code", None) == "BUSINESS_UDF_PERMANENT":
+            raise RuntimeError(f"split {attempt.split_id} rejected by the business UDF: {error}") from error
         if attempt.tries >= max_attempts or attempt.attempt_id == 0xFFFFFFFF:
             raise RuntimeError(
                 f"split {attempt.split_id} exhausted attempts at {attempt.attempt_id}: {error}"
@@ -221,9 +235,16 @@ def _redact(detail, payload):
     return detail
 
 
+def _redact_worker_error(detail, payload):
+    return _redact(detail, {**_inherited_payload(), **payload})
+
+
 def _invoke(executable, args, *, payload, receipt=None, timeout=None, report_failure=False):
     environment = {**os.environ, **payload}
-    if report_failure:
+    if report_failure or (
+        args[0] in ("run-split", "run-dag-task")
+        and "DF_DIST_BUSINESS_UDF_CONFIG" in environment
+    ):
         environment["DF_DIST_REPORT_ATTEMPT_FAILURE"] = "1"
     try:
         result = subprocess.run(
@@ -239,7 +260,7 @@ def _invoke(executable, args, *, payload, receipt=None, timeout=None, report_fai
     except subprocess.TimeoutExpired:
         raise TimeoutError(f"dist-worker {args[0]} timed out") from None
     if result.returncode:
-        detail = _redact(result.stderr, payload)
+        detail = _redact_worker_error(result.stderr, payload)
         message = f"dist-worker {args[0]} exited {result.returncode}: {detail.strip()}"
         if args[0] in ("run-split", "run-dag-task"):
             with suppress(ValueError, AttributeError):
@@ -342,14 +363,16 @@ def _worker_executable(worker, directory, payload):
 class WorkerCli:
     """Adapter for the worker's serde JSON and Parquet artifact protocol."""
 
-    redact = staticmethod(_redact)
+    redact = staticmethod(_redact_worker_error)
 
     def __init__(self, executable, sql, tables, job_path, output_root, row_key=None,
                  *, local_executable=None, payload=None, stage_tables=(),
-                 stage_dlq_tables=(), lance_tables=(), paimon_tables=(), prepared=False):
+                 stage_dlq_tables=(), lance_tables=(), paimon_tables=(), prepared=False,
+                 input_dialect=None):
         self.executable = executable
         self.local_executable = local_executable or executable
         self.sql = sql
+        self.input_dialect = input_dialect
         self.tables = tables
         self.stage_tables = stage_tables
         self.stage_dlq_tables = stage_dlq_tables
@@ -364,6 +387,7 @@ class WorkerCli:
     def _plan_args(self, command):
         args = [command, "--sql", self.sql, "--out", str(self.job_path),
                 "--output-root", self.output_root]
+        args.extend(_input_dialect_args(self.input_dialect))
         for flag, tables in zip(_TABLE_FLAGS, (
                 self.tables, self.stage_tables, self.stage_dlq_tables, self.lance_tables,
                 self.paimon_tables)):
@@ -391,18 +415,18 @@ class RayExecutor:
     """Run one child process per Ray task and return its small JSON receipt."""
 
     def __init__(self, worker, timeout, address=None, *, confirm_stop=False, report_failure=False,
-                 backfill=False):
+                 backfill=False, scheduling_strategy=None):
         ray = _connect_ray(address)
         ray.cloudpickle.register_pickle_by_value(sys.modules[__name__])
         self._ray = ray
         self._confirm_stop = confirm_stop
-        self._payload = ray.put(worker.payload)
+        self._payload = ray.put(_ray_worker_payload(worker))
         self._job_path = worker.job_path
         self._job = None
         self._worker = worker.executable
         self._timeout = timeout
 
-        @ray.remote(num_cpus=1, max_retries=0)
+        @ray.remote(num_cpus=1, max_retries=0, **_ray_scheduling_options(scheduling_strategy))
         def run_split(executable, job, payload_refs, split_id, attempt_id, timeout, stage_id=None):
             # Ray dereferences top-level task arguments before executing the task.
             payload = ray.get(payload_refs[0])
@@ -457,11 +481,12 @@ def _connect_ray(address):
 
     _validate_ray_address(address)
     if not ray.is_initialized():
+        # Keep forwarded Ray worker logs out of the driver's JSON stdout.
         if address in (None, "auto"):
-            ray.init()
+            ray.init(log_to_driver=False)
         else:
             try:
-                ray.init(address=address)
+                ray.init(address=address, log_to_driver=False)
             except RuntimeError as error:
                 if address.startswith("ray://") and str(error).startswith("Version mismatch:"):
                     raise ValueError(
@@ -488,16 +513,18 @@ def _actor_job(stack, worker, args, *, observe_attempts=False, backfill=False, d
     ray.cloudpickle.register_pickle_by_value(worker_pool)
     ray.cloudpickle.register_pickle_by_value(sys.modules[__name__])
 
-    @ray.remote(num_cpus=1, max_concurrency=2, max_restarts=0, max_task_retries=0)
+    @ray.remote(num_cpus=1, max_concurrency=2, max_restarts=0, max_task_retries=0,
+                **_ray_scheduling_options(args.scheduling_strategy))
     class WorkerActor(worker_pool.DistWorkerActor):
         def __init__(self, executable, job_id, job, payload_refs, timeout):
             super().__init__(
                 executable, job_id, job, ray.get(payload_refs[0]), timeout,
-                _worker_executable, _redact, backfill=backfill, dag=dag,
+                _worker_executable, _redact_worker_error, backfill=backfill, dag=dag,
             )
 
     executor = worker_pool.RayActorExecutor(
-        ray, worker, args.timeout, WorkerActor, _wait_ready, observe_attempts=observe_attempts,
+        ray, worker, args.timeout, WorkerActor, _wait_ready, payload=_ray_worker_payload(worker),
+        observe_attempts=observe_attempts,
     )
     stack.callback(executor.close)
     coordinator = worker
@@ -535,6 +562,19 @@ def _validate_scheduler(execution_mode, pool_size, limiter, *, allow_local=False
         _positive_int(pool_size, "--pool-size")
 
 
+def _validate_scheduling_strategy(execution_mode, strategy):
+    if strategy is None:
+        return
+    if strategy != "SPREAD":
+        raise ValueError("--scheduling-strategy must be SPREAD")
+    if execution_mode == "local":
+        raise ValueError("--scheduling-strategy requires Ray actor or task execution")
+
+
+def _ray_scheduling_options(strategy):
+    return {} if strategy is None else {"scheduling_strategy": strategy}
+
+
 def _rate_limiter(max_global_inflight, splits_per_minute, **options):
     limiter = GlobalRateLimiter(max_global_inflight, splits_per_minute, **options)
     if limiter.observes_attempts or max_global_inflight is not None or splits_per_minute is not None:
@@ -562,6 +602,13 @@ def _table_bindings(*groups, required=True):
             name, _, path = binding.partition("=")
             if not name.strip() or name != name.strip() or not path.strip():
                 raise ValueError(f"{flag} expects name=path bindings")
+            if flag == "--paimon-table" and _is_paimon_s3_path(path):
+                try:
+                    uri = urlsplit(path.lstrip(_URL_LEADING_CONTROLS))
+                except ValueError:
+                    raise ValueError("--paimon-table requires a credential-free S3 URI") from None
+                if not uri.netloc or any(c in uri.netloc for c in "@:") or "?" in path or "#" in path:
+                    raise ValueError("--paimon-table requires a credential-free S3 URI")
             if name in names:
                 raise ValueError(f"Duplicate table name in {flag}")
             names.add(name)
@@ -569,6 +616,22 @@ def _table_bindings(*groups, required=True):
     if required and not names:
         raise ValueError("Supply at least one " + ", ".join(_TABLE_FLAGS[:-1])
                          + f" or {_TABLE_FLAGS[-1]}")
+
+
+def _is_paimon_s3_path(path):
+    # Use the same URL normalization as the Rust planner when deciding
+    # whether AWS settings stay on the execution node.
+    scheme, colon, _ = path.lstrip(_URL_LEADING_CONTROLS).partition(":")
+    return bool(colon) and scheme.translate(_URL_EMBEDDED_CONTROLS).lower() == "s3"
+
+
+def _ray_worker_payload(worker):
+    if any(_is_paimon_s3_path(binding.partition("=")[2])
+           for binding in getattr(worker, "paimon_tables", ())):
+        # The planner may use its own AWS settings. Paimon S3 workers get AWS
+        # credentials and endpoint options from their local environment.
+        return {name: value for name, value in worker.payload.items() if not name.startswith("AWS_")}
+    return worker.payload
 
 
 def _read_payload(stream):
@@ -614,6 +677,7 @@ def _inherited_payload():
 def _replay_args(args):
     options = ["--base-output-root", args.base_output_root, "--output-root", args.output_root,
                "--sql", args.sql, "--row-key", args.row_key, "--batch-size", str(args.batch_size)]
+    options.extend(_input_dialect_args(args.input_dialect))
     for flag, tables in (("--table", args.table), ("--stage-table", args.stage_table)):
         for table in tables:
             options.extend((flag, table))
@@ -627,7 +691,8 @@ def _run_stage(stack, args, payload, limiter):
     worker = WorkerCli(args.worker, args.sql, args.table, job_path, args.output_root,
                        args.row_key, payload=payload, prepared=replay is not None,
                        stage_tables=args.stage_table, stage_dlq_tables=args.stage_dlq_table,
-                       lance_tables=args.lance_table, paimon_tables=args.paimon_table)
+                       lance_tables=args.lance_table, paimon_tables=args.paimon_table,
+                       input_dialect=args.input_dialect)
     if replay is not None:
         worker.local_executable = _worker_executable(args.worker, directory, payload)
         if args.execution_mode == "local":
@@ -650,7 +715,8 @@ def _run_stage(stack, args, payload, limiter):
         coordinator, concurrency = worker, args.concurrency
         executor = RayExecutor(worker, args.timeout, args.ray_address,
                                confirm_stop=limiter is not None and limiter.confirm_stop,
-                               report_failure=limiter is not None and limiter.observes_attempts)
+                               report_failure=limiter is not None and limiter.observes_attempts,
+                               scheduling_strategy=args.scheduling_strategy)
     if replay is None:
         worker.local_executable = _worker_executable(args.worker, directory, payload)
     manifest = drive(coordinator, lambda: executor, timeout=args.timeout, concurrency=concurrency,
@@ -746,7 +812,8 @@ def _run_backfill(stack, args, payload):
     if args.execution_mode == "actor":
         _, executor, concurrency = _actor_job(stack, worker, args, backfill=True)
     elif args.execution_mode == "task":
-        executor = RayExecutor(worker, args.timeout, args.ray_address, confirm_stop=True, backfill=True)
+        executor = RayExecutor(worker, args.timeout, args.ray_address, confirm_stop=True, backfill=True,
+                               scheduling_strategy=args.scheduling_strategy)
     else:
         executor = _LocalExecutor(worker, concurrency, args.timeout, backfill=True)
         stack.callback(executor.close)
@@ -754,7 +821,7 @@ def _run_backfill(stack, args, payload):
                  max_attempts=args.max_attempts, receipt_matches=worker.receipt_matches)
 
 
-def main():
+def main(output=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--worker", default="dist-worker", help="Local executable or s3://bucket/key",
@@ -762,6 +829,8 @@ def main():
     work = parser.add_mutually_exclusive_group(required=True)
     work.add_argument("--sql")
     work.add_argument("--backfill-dataset", help="Backfill a Lance dataset from --output-root")
+    parser.add_argument("--input-dialect", choices=_INPUT_DIALECTS,
+                        help="Input SQL dialect (default: ansi)")
     for flag in _TABLE_FLAGS:
         parser.add_argument(flag, action="append", default=[])
     parser.add_argument("--job")
@@ -779,6 +848,8 @@ def main():
     parser.add_argument("--concurrency", type=int, default=4)
     parser.add_argument("--max-attempts", type=int, default=3)
     parser.add_argument("--execution-mode", choices=("local", "actor", "task"), default="actor")
+    parser.add_argument("--scheduling-strategy", choices=("SPREAD",),
+                        help="Prefer spreading Ray tasks and actors across nodes")
     parser.add_argument("--pool-size", type=int, help="Maximum actor count (defaults to --concurrency)")
     parser.add_argument("--max-global-inflight", type=int, help="Maximum active split attempts per job")
     parser.add_argument("--max-splits-per-minute", "--splits-per-minute", type=int,
@@ -794,6 +865,7 @@ def main():
         try:
             _validate_ray_address(args.ray_address)
             _validate_dispatch(args.timeout, args.concurrency, args.max_attempts)
+            _validate_scheduling_strategy(args.execution_mode, args.scheduling_strategy)
             limiter = _rate_limiter(
                 args.max_global_inflight, args.max_splits_per_minute,
                 max_rpm=args.max_rpm, max_tpm=args.max_tpm,
@@ -855,8 +927,17 @@ def main():
             parser.error(_redact(str(error), {**_inherited_payload(), **payload}))
         except (OSError, RuntimeError, ImportError) as error:
             parser.exit(1, f"{_redact(str(error), {**_inherited_payload(), **payload})}\n")
-    print(json.dumps(result))
+    print(json.dumps(result), file=output)
+
+
+def _cli_main():
+    # Ray and native dependencies can write directly to fd 1 even with
+    # log_to_driver disabled. Keep the result pipe dedicated to the protocol.
+    stdout = sys.stdout.fileno()
+    with os.fdopen(os.dup(stdout), "w", encoding="utf-8") as result:
+        os.dup2(sys.stderr.fileno(), stdout)
+        main(output=result)
 
 
 if __name__ == "__main__":
-    main()
+    _cli_main()

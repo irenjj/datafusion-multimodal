@@ -12,12 +12,16 @@ mod filter;
 #[doc(hidden)]
 pub mod index_build;
 mod lance_table;
+#[doc(hidden)]
+pub mod late_read;
 mod media;
 pub mod paimon_storage;
 mod paimon_table;
 mod scan;
 #[doc(hidden)]
 pub mod search;
+#[doc(hidden)]
+pub mod semantic;
 mod split;
 mod stores;
 mod validation;

@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -15,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from types import MappingProxyType
 from urllib.parse import quote, unquote, urlsplit
 
@@ -22,6 +24,8 @@ _MANIFEST = "STAGE_MANIFEST.json"
 _SCHEMA = "df-stage-manifest-v1"
 _FINGERPRINT = re.compile(r"[a-f0-9]{64}")
 _U64_MAX = (1 << 64) - 1
+_S3_GET_ATTEMPTS = 3
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -70,7 +74,7 @@ class StageResult:
         else:
             location = location.parent.resolve() / location.name
             content = _read_local(location)
-        return cls._from_document(_decode_manifest(content), location.parent)
+        return cls._from_content(content, location)
 
     @classmethod
     def load(cls, output_root):
@@ -89,7 +93,13 @@ class StageResult:
             if not _exists(path):
                 path = _one_manifest(_local_manifests(root), str(root))
             content = _read_local(path)
-        return cls._from_document(_decode_manifest(content), path.parent)
+        return cls._from_content(content, path)
+
+    @classmethod
+    def _from_content(cls, content, location):
+        source = "s3_manifest" if isinstance(location, _S3Path) else "local_manifest"
+        document = _decode_manifest(content, source=source, location=_uri(location))
+        return cls._from_document(document, location.parent)
 
     def data_uris(self) -> list[str]:
         """Return winning data paths in split ID order."""
@@ -147,21 +157,24 @@ class StageResult:
             plan_fingerprint=fingerprint,
             output_rows=data_rows,
             dlq_rows=dlq_rows,
-            dlq_by_code=MappingProxyType({code: _count(by_code, code) for code in by_code}),
+            dlq_by_code=MappingProxyType({
+                code: _count(by_code, code, label="dlq_by_code") for code in by_code
+            }),
             input_tokens=_count(manifest, "input_tokens", default=0),
             output_tokens=_count(manifest, "output_tokens", default=0),
             llm_requests=_count(manifest, "llm_requests", default=0),
             llm_retries=_count(manifest, "llm_retries", default=0),
             llm_usage_by_provider=MappingProxyType({
                 provider: MappingProxyType({
-                    name: _count(_object(usage, provider), name)
+                    name: _count(_object(usage, provider, label="llm_usage_by_provider"), name)
                     for name in ("input_tokens", "output_tokens", "requests")
                 }) for provider in usage
             }),
             _data=tuple(data),
             _dlq=tuple(dlq),
             rate_limit_stats=MappingProxyType({
-                name: _count(rate_limit_stats, name) for name in rate_limit_stats
+                name: _count(rate_limit_stats, name, label="rate_limit_stats")
+                for name in rate_limit_stats
             }),
         )
 
@@ -172,33 +185,39 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
               splits_per_minute=None, secrets=None, secrets_file=None,
               stage_tables=None, stage_dlq_tables=None, lance_tables=None, paimon_tables=None,
               max_rpm=None, max_tpm=None, adaptive_concurrency=False,
-              adaptive_cooldown=None, adaptive_increase_every=None) -> StageResult:
+              adaptive_cooldown=None, adaptive_increase_every=None,
+              input_dialect=None, scheduling_strategy=None) -> StageResult:
     """Plan, run and finalize a stage through the Ray driver CLI.
 
     Table bindings are mappings of names to locations or iterables of
-    ``name=path`` strings. Supply at least one binding. Paimon tables require
-    a local path or file URI that every worker can read.
+    ``name=path`` strings. Supply at least one binding. For Paimon S3 tables,
+    each worker uses its own AWS environment, including credentials.
     The default execution mode is actor. ``pool_size`` applies only to actors.
+    Set ``scheduling_strategy="SPREAD"`` to prefer placing Ray actors or tasks
+    on different nodes.
     ``max_rpm`` and ``max_tpm`` are soft budgets for the coordinator. Enable
     ``adaptive_concurrency`` to tune dispatch on worker feedback. The returned
     result includes this driver's ``rate_limit_stats`` when these features run.
     ``timeout`` is the per-attempt timeout in seconds. Supply worker environment
     variables through ``secrets`` (JSON sent on stdin) or a regular
     ``secrets_file`` with mode 0600.
+    ``input_dialect`` accepts ``ansi`` (default), ``spark`` or ``starrocks``.
     """
     if __package__:
         from . import ray_driver
     else:
         import ray_driver
 
+    dialect_args = ray_driver._input_dialect_args(input_dialect)
     ray_driver._validate_ray_address(ray_address)
     ray_driver._validate_dispatch(timeout, concurrency, max_attempts)
     limiter, rate_flags = _rate_limit_args(
         ray_driver, max_global_inflight, splits_per_minute, max_rpm, max_tpm,
         adaptive_concurrency, adaptive_cooldown, adaptive_increase_every,
     )
-    ray_driver._validate_scheduler("actor" if execution_mode is None else execution_mode,
-                                   pool_size, limiter)
+    mode = "actor" if execution_mode is None else execution_mode
+    ray_driver._validate_scheduler(mode, pool_size, limiter)
+    ray_driver._validate_scheduling_strategy(mode, scheduling_strategy)
     bindings = list(ray_driver._table_bindings(
         tables, stage_tables, stage_dlq_tables, lance_tables, paimon_tables,
     ))
@@ -226,20 +245,19 @@ def run_stage(*, sql, output_root, tables=None, row_key=None, worker="dist-worke
             f"--worker={os.fspath(worker)}", f"--sql={sql}", f"--output-root={_uri(root)}",
             "--job", str(Path(directory) / "stage-job.json"),
             f"--concurrency={concurrency}", f"--timeout={timeout}", f"--max-attempts={max_attempts}",
+            *dialect_args,
         ]
         command.extend(f"{flag}={binding}" for flag, binding in bindings)
         command.extend(f"{flag}={value}" for flag, value in (
             ("--row-key", row_key), ("--ray-address", ray_address),
             ("--execution-mode", execution_mode), ("--pool-size", pool_size),
+            ("--scheduling-strategy", scheduling_strategy),
         ) if value is not None)
         command.extend(rate_flags)
         command.extend(secret_flags)
-        result = subprocess.run(command, input=secret_input, capture_output=True,
-                                text=True, errors="replace", check=False)
-        if result.returncode:
-            detail = ray_driver._redact(result.stderr, redactions)
-            raise RuntimeError(f"Ray stage driver exited {result.returncode}: {detail.strip()}")
-        manifest = _decode_manifest(result.stdout)
+        manifest = _driver_result(
+            ray_driver, command, secret_input, name="Ray stage driver", redactions=redactions,
+        )
     stage_root = root.joinpath("stages", _plan_fingerprint(manifest))
     return StageResult._from_document(manifest, stage_root)
 
@@ -250,14 +268,16 @@ def run_dag(*, sql, output_root, tables=None, stage_tables=None, paimon_tables=N
             adaptive_concurrency=False, adaptive_cooldown=None, adaptive_increase_every=None,
             splits_per_minute=None, timeout=60.0, max_attempts=3, worker_pool=None,
             cleanup_intermediate_shuffle=False, secrets=None, secrets_file=None,
-            worker="dist-worker", ray_address=None) -> StageResult:
+            worker="dist-worker", ray_address=None, input_dialect=None, scheduling_strategy=None) -> StageResult:
     """Execute a physical DAG and return its final Parquet result and stage publications.
 
     Use a fresh output root. Local mode runs independent child processes. Actor
     mode reuses a single Ray worker pool and task mode uses one Ray task per
     attempt. Actor capacity can be set with either pool_size or worker_pool.
+    Set ``scheduling_strategy="SPREAD"`` to spread Ray placements.
     Inputs and output must be reachable by every worker. For AI error envelopes,
     row_key identifies a non-null field present at the inference boundary.
+    ``input_dialect`` accepts ``ansi`` (default), ``spark`` or ``starrocks``.
     """
     if __package__:
         from . import dag_driver, ray_driver
@@ -265,6 +285,7 @@ def run_dag(*, sql, output_root, tables=None, stage_tables=None, paimon_tables=N
         import dag_driver
         import ray_driver
 
+    dialect_args = ray_driver._input_dialect_args(input_dialect)
     if worker_pool is not None:
         if pool_size is not None:
             raise ValueError("pool_size and worker_pool are mutually exclusive")
@@ -274,6 +295,7 @@ def run_dag(*, sql, output_root, tables=None, stage_tables=None, paimon_tables=N
     dag_driver.validate_dag_dispatch(
         execution_mode, pool_size, ray_address, max_attempts, cleanup_intermediate_shuffle,
     )
+    ray_driver._validate_scheduling_strategy(execution_mode, scheduling_strategy)
     _, rate_flags = _rate_limit_args(
         ray_driver, max_global_inflight, splits_per_minute, max_rpm, max_tpm,
         adaptive_concurrency, adaptive_cooldown, adaptive_increase_every,
@@ -281,7 +303,8 @@ def run_dag(*, sql, output_root, tables=None, stage_tables=None, paimon_tables=N
     bindings = list(ray_driver._table_bindings(
         tables, stage_tables, stage_dlq_tables, lance_tables, paimon_tables,
     ))
-    payload = _worker_payload(ray_driver, secrets, secrets_file)
+    payload = (None if secrets is None and secrets_file is None
+               else _worker_payload(ray_driver, secrets, secrets_file))
     root = _location(output_root)
     if isinstance(root, Path):
         root = root.resolve()
@@ -289,25 +312,30 @@ def run_dag(*, sql, output_root, tables=None, stage_tables=None, paimon_tables=N
         sys.executable, "-B", str(Path(ray_driver.__file__).resolve()), "--dag",
         f"--worker={os.fspath(worker)}", f"--sql={sql}", f"--output-root={_uri(root)}",
         f"--execution-mode={execution_mode}", f"--concurrency={concurrency}",
-        f"--timeout={timeout}", f"--max-attempts={max_attempts}", "--secrets-stdin",
+        f"--timeout={timeout}", f"--max-attempts={max_attempts}",
+        *dialect_args,
     ]
     command.extend(f"{flag}={binding}" for flag, binding in bindings)
     command.extend(f"{flag}={value}" for flag, value in (
         ("--ray-address", ray_address), ("--pool-size", pool_size), ("--row-key", row_key),
+        ("--scheduling-strategy", scheduling_strategy),
     ) if value is not None)
     command.extend(rate_flags)
     if cleanup_intermediate_shuffle:
         command.append("--cleanup-intermediate-shuffle")
-    result = subprocess.run(
-        command, input=json.dumps(payload), capture_output=True, text=True, errors="replace",
-        check=False,
+    if payload is not None:
+        command.append("--secrets-stdin")
+    document = _driver_result(
+        ray_driver, command, None if payload is None else json.dumps(payload),
+        name="DAG driver", redactions={**ray_driver._inherited_payload(), **(payload or {})},
     )
-    if result.returncode:
-        detail = ray_driver._redact(result.stderr, {**ray_driver._inherited_payload(), **payload})
-        raise RuntimeError(f"DAG driver exited {result.returncode}: {detail.strip()}")
-    document = _decode_manifest(result.stdout)
-    stages = tuple(DagStageSummary(**stage) for stage in document["stages"])
-    final = StageResult._from_document(document["manifest"], _location(stages[-1].output_root))
+    try:
+        stages = tuple(DagStageSummary(**stage) for stage in document["stages"])
+        final_manifest = document["manifest"]
+        final_root = _location(stages[-1].output_root)
+    except (TypeError, KeyError, IndexError, ValueError):
+        raise ValueError("Invalid DAG driver response envelope") from None
+    final = StageResult._from_document(final_manifest, final_root)
     return replace(final, stages=stages)
 
 
@@ -317,19 +345,22 @@ def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_
                max_attempts=3, secrets=None, max_global_inflight=None,
                splits_per_minute=None, max_rpm=None, max_tpm=None,
                adaptive_concurrency=False, adaptive_cooldown=None,
-               adaptive_increase_every=None) -> StageResult:
+               adaptive_increase_every=None, input_dialect=None, scheduling_strategy=None) -> StageResult:
     """Replay failed keys and load the merged stage using the regular manifest layout.
 
     Bind the replay SQL's source to one Parquet location in ``tables``, or pass a
     ``name=path`` string in ``stage_table``. Secrets are sent as worker environment
-    settings over stdin. A Ray address, pool size or coordinator limits select
-    actor mode by default. With none of these options, replay runs locally.
+    settings over stdin. A Ray address, pool size, scheduling strategy or
+    coordinator limits select actor mode by default. With none of these
+    options, replay runs locally.
+    ``input_dialect`` selects the replay SQL syntax as in ``run_stage``.
     """
     if __package__:
         from . import ray_driver
     else:
         import ray_driver
 
+    dialect_args = ray_driver._input_dialect_args(input_dialect)
     ray_driver._validate_ray_address(ray_address)
     ray_driver._validate_dispatch(timeout, concurrency, max_attempts)
     limiter, rate_flags = _rate_limit_args(
@@ -340,9 +371,12 @@ def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_
         tables, [stage_table] if stage_table is not None else None, required=False,
     ))
     if execution_mode is None:
-        execution_mode = "actor" if any(value is not None for value in (ray_address, pool_size, limiter)) else "local"
+        execution_mode = "actor" if any(value is not None for value in (
+            ray_address, pool_size, limiter, scheduling_strategy,
+        )) else "local"
     ray_driver._validate_scheduler(execution_mode, pool_size, limiter,
                                    allow_local=True, ray_address=ray_address)
+    ray_driver._validate_scheduling_strategy(execution_mode, scheduling_strategy)
     base = _location(base_output_root)
     root = _location(output_root)
     if isinstance(base, Path):
@@ -355,9 +389,11 @@ def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_
         f"--base-output-root={_uri(base)}", f"--output-root={_uri(root)}",
         f"--execution-mode={execution_mode}", f"--batch-size={batch_size}",
         f"--concurrency={concurrency}", f"--timeout={timeout}", f"--max-attempts={max_attempts}",
+        *dialect_args,
     ]
     command.extend(f"{flag}={binding}" for flag, binding in bindings)
-    for flag, value in (("ray-address", ray_address), ("pool-size", pool_size)):
+    for flag, value in (("ray-address", ray_address), ("pool-size", pool_size),
+                        ("scheduling-strategy", scheduling_strategy)):
         if value is not None:
             command.append(f"--{flag}={value}")
     command.extend(rate_flags)
@@ -365,14 +401,25 @@ def replay_dlq(*, base_output_root, output_root, sql, row_key, tables=(), stage_
     if secrets is not None:
         payload = ray_driver._validate_payload(dict(secrets))
         command.append("--secrets-stdin")
+    document = _driver_result(
+        ray_driver, command, None if secrets is None else json.dumps(payload),
+        name="Replay driver", redactions={**ray_driver._inherited_payload(), **payload},
+    )
+    return StageResult._from_document(document, root)
+
+
+def _driver_result(ray_driver, command, secret_input, *, name, redactions):
     result = subprocess.run(
-        command, input=None if secrets is None else json.dumps(payload),
-        capture_output=True, text=True, errors="replace", check=False,
+        command, input=None if secret_input is None else secret_input.encode("utf-8"),
+        capture_output=True, check=False,
     )
     if result.returncode:
-        detail = ray_driver._redact(result.stderr, {**ray_driver._inherited_payload(), **payload})
-        raise RuntimeError(f"Replay driver exited {result.returncode}: {detail.strip()}")
-    return StageResult._from_document(_decode_manifest(result.stdout), root)
+        detail = result.stderr
+        if isinstance(detail, bytes):
+            detail = detail.decode("utf-8", errors="replace")
+        detail = ray_driver._redact(detail, redactions)
+        raise RuntimeError(f"{name} exited {result.returncode}: {detail.strip()}")
+    return _decode_manifest(result.stdout, source="driver_stdout", location=name)
 
 
 def _rate_limit_args(ray_driver, max_global_inflight, splits_per_minute, max_rpm, max_tpm,
@@ -412,7 +459,8 @@ def gc_stage(output_root, dry_run=False, worker="dist-worker"):
 
 def backfill_lance(dataset, stage_output_root, *, worker="dist-worker",
                    execution_mode="local", concurrency=4, pool_size=None, ray_address=None,
-                   timeout=60.0, max_attempts=3, secrets=None, secrets_file=None) -> int:
+                   timeout=60.0, max_attempts=3, secrets=None, secrets_file=None,
+                   scheduling_strategy=None) -> int:
     """Publish a Lance backfill from a complete stage and return the new version.
 
     Use local subprocesses, Ray actors, or Ray tasks. Timeout and retries apply
@@ -427,6 +475,7 @@ def backfill_lance(dataset, stage_output_root, *, worker="dist-worker",
     ray_driver._validate_dispatch(timeout, concurrency, max_attempts)
     ray_driver._validate_scheduler(execution_mode, pool_size, None, allow_local=True,
                                    ray_address=ray_address)
+    ray_driver._validate_scheduling_strategy(execution_mode, scheduling_strategy)
     payload = _worker_payload(ray_driver, secrets, secrets_file)
     command = [
         sys.executable, "-B", str(Path(ray_driver.__file__).resolve()),
@@ -437,13 +486,13 @@ def backfill_lance(dataset, stage_output_root, *, worker="dist-worker",
     ]
     command.extend(f"{flag}={value}" for flag, value in (
         ("--ray-address", ray_address), ("--pool-size", pool_size),
+        ("--scheduling-strategy", scheduling_strategy),
     ) if value is not None)
-    result = subprocess.run(command, input=json.dumps(payload), capture_output=True,
-                            text=True, errors="replace", check=False)
-    if result.returncode:
-        detail = ray_driver._redact(result.stderr, {**ray_driver._inherited_payload(), **payload})
-        raise RuntimeError(f"Lance backfill driver exited {result.returncode}: {detail.strip()}")
-    return _count(_decode_manifest(result.stdout), "dataset_version")
+    document = _driver_result(
+        ray_driver, command, json.dumps(payload), name="Lance backfill driver",
+        redactions={**ray_driver._inherited_payload(), **payload},
+    )
+    return _count(document, "dataset_version")
 
 
 def build_lance_index(dataset, column, *, kind, num_partitions=None, metric=None, name=None,
@@ -548,17 +597,17 @@ def _plan_fingerprint(manifest):
     return fingerprint
 
 
-def _count(mapping, name, *, default=None, maximum=_U64_MAX):
+def _count(mapping, name, *, default=None, maximum=_U64_MAX, label=None):
     value = mapping.get(name, default)
     if type(value) is not int or not 0 <= value <= maximum:
-        raise ValueError(f"Invalid integer for manifest field {name}")
+        raise ValueError(f"Invalid integer for manifest field {label or name}")
     return value
 
 
-def _object(mapping, name, *, default=None):
+def _object(mapping, name, *, default=None, label=None):
     value = mapping.get(name, default)
     if not isinstance(value, dict):
-        raise ValueError(f"Invalid object for manifest field {name}")
+        raise ValueError(f"Invalid object for manifest field {label or name}")
     return value
 
 
@@ -611,11 +660,19 @@ def _one_manifest(paths, root):
     return path
 
 
-def _decode_manifest(content):
+def _decode_manifest(content, *, source, location):
     try:
         return json.loads(content)
-    except (UnicodeError, ValueError):
-        raise ValueError("Invalid stage manifest JSON") from None
+    except json.JSONDecodeError as error:
+        position = f"line={error.lineno} column={error.colno} char_offset={error.pos}"
+    except UnicodeDecodeError as error:
+        position = f"byte_offset={error.start}"
+    except (ValueError, RecursionError):
+        position = "offset=unknown"
+    length = len(content.encode("utf-8", errors="surrogatepass") if isinstance(content, str) else content)
+    raise ValueError(
+        f"Invalid stage manifest JSON (source={source} location={location!r} bytes={length} {position})"
+    ) from None
 
 
 def _s3_client():
@@ -629,7 +686,11 @@ def _s3_client():
     region = os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION")
     virtual = os.getenv("AWS_VIRTUAL_HOSTED_STYLE_REQUEST", "").lower()
     style = {"true": "virtual", "false": "path"}.get(virtual)
-    config = Config(s3={"addressing_style": style}) if style else None
+    # Retries are decided by the read operation using typed transport failures.
+    config = Config(
+        retries={"total_max_attempts": 1},
+        s3={"addressing_style": style} if style else None,
+    )
     try:
         return boto3.client("s3", endpoint_url=endpoint, region_name=region, config=config)
     except Exception:
@@ -637,22 +698,77 @@ def _s3_client():
 
 
 def _s3_missing(error):
-    return getattr(error, "response", {}).get("Error", {}).get("Code") in (
-        "NoSuchKey", "404", "NotFound",
-    )
+    return _s3_error_code(error) in ("NoSuchKey", "404", "NotFound")
+
+
+def _s3_error_code(error):
+    response = getattr(error, "response", None) or {}
+    return (response.get("Error") or {}).get("Code")
+
+
+def _s3_read_failure(error):
+    # Use only modeled S3 error codes, HTTP status, and typed I/O failures.
+    # Exception strings can contain the response body and signed request URLs.
+    code = _s3_error_code(error)
+    if code in ("AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken"):
+        return "authorization", False, None
+    try:
+        from botocore import exceptions
+    except ImportError:
+        return "request_failed", False, None
+    if isinstance(error, exceptions.ClientError):
+        status = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
+        if code in ("SlowDown", "Throttling", "RequestTimeout", "ServiceUnavailable", "InternalError"):
+            return "temporary_service_error", True, None
+        if status in (429, 500, 502, 503, 504):
+            return f"http_{status}", True, None
+    if isinstance(error, exceptions.IncompleteReadError):
+        return "incomplete_body", True, _byte_count(error.kwargs.get("actual_bytes"))
+    if isinstance(error, (exceptions.ConnectTimeoutError, exceptions.ReadTimeoutError,
+                          exceptions.ConnectionClosedError, exceptions.ResponseStreamingError)):
+        return "interrupted_transport", True, None
+    return "request_failed", False, None
+
+
+def _byte_count(value):
+    return value if type(value) is int and value >= 0 else None
 
 
 def _read_s3(client, location, *, missing_ok=False):
-    try:
-        obj = client.get_object(Bucket=location.bucket, Key=location.key)
-        with closing(obj["Body"]) as body:
-            return body.read()
-    except Exception as error:
-        if _s3_missing(error):
-            if missing_ok:
-                return None
-            raise FileNotFoundError(f"No stage manifest at {location.uri()}") from None
-        raise OSError(f"Could not read S3 stage manifest at {location.uri()}; check AWS settings and permissions") from None
+    request = {"Bucket": location.bucket, "Key": location.key}
+    for attempt in range(1, _S3_GET_ATTEMPTS + 1):
+        obj = None
+        expected = None
+        try:
+            obj = client.get_object(**request)
+            expected = _byte_count(obj.get("ContentLength"))
+            if isinstance(obj.get("ETag"), str):
+                request.setdefault("IfMatch", obj["ETag"])
+            with closing(obj["Body"]) as body:
+                content = body.read()
+            length = len(content)
+            if expected is None or length == expected:
+                return content
+            reason, retry = "length_mismatch", length < expected
+        except Exception as error:
+            if obj is None and _s3_missing(error):
+                if missing_ok:
+                    return None
+                raise FileNotFoundError(
+                    f"No stage manifest (source=s3_manifest location={location.uri()!r} bytes=unknown)"
+                ) from None
+            reason, retry, length = _s3_read_failure(error)
+        detail = (
+            f"source=s3_manifest location={location.uri()!r} bytes={length if length is not None else 'unknown'} "
+            f"expected_bytes={expected if expected is not None else 'unknown'} "
+            f"reason={reason} attempt={attempt}"
+        )
+        if not retry or attempt == _S3_GET_ATTEMPTS:
+            raise OSError(
+                f"Could not read S3 stage manifest ({detail}); check AWS settings and permissions"
+            ) from None
+        _LOG.debug("Retrying stage manifest GET (%s)", detail)
+        time.sleep(0.1 * (2 ** (attempt - 1)))
 
 
 def _s3_manifests(client, root):
@@ -674,4 +790,7 @@ def _s3_manifests(client, root):
                         raise
                     yield manifest
     except Exception:
-        raise OSError(f"Could not discover finalized stages under {root.uri()}; check AWS settings and permissions") from None
+        raise OSError(
+            f"Could not discover finalized stages (source=s3_manifest location={root.uri()!r} "
+            "bytes=unknown); check AWS settings and permissions"
+        ) from None

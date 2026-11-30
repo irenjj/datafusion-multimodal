@@ -55,7 +55,16 @@ pub(super) fn vector(json: &str) -> Result<Vec<f32>> {
 }
 
 pub(super) fn indices(table: &PinnedLakeTable, request: &SearchRequest) -> Result<()> {
-    let schema = table.schema();
+    for required in index_requirements(&table.schema(), request)? {
+        table.validate_index(&required)?;
+    }
+    Ok(())
+}
+
+pub(super) fn index_requirements(
+    schema: &SchemaRef,
+    request: &SearchRequest,
+) -> Result<Vec<RequiredIndexSpec>> {
     let vector = schema
         .field_with_name(&request.vector_column)
         .map_err(|_| {
@@ -76,19 +85,19 @@ pub(super) fn indices(table: &PinnedLakeTable, request: &SearchRequest) -> Resul
             request.vector.len()
         );
     }
-    table.validate_index(&RequiredIndexSpec::Vector {
+    let mut required = vec![RequiredIndexSpec::Vector {
         column: request.vector_column.clone(),
         dimension: *dimension as u32,
-    })?;
+    }];
     if let Some(text) = &request.text {
         schema.field_with_name(&text.column).map_err(|_| {
             plan_datafusion_err!("Unknown lake search text column {:?}", text.column)
         })?;
-        table.validate_index(&RequiredIndexSpec::FullText {
+        required.push(RequiredIndexSpec::FullText {
             column: text.column.clone(),
-        })?;
+        });
     }
-    Ok(())
+    Ok(required)
 }
 
 pub(super) fn filter_sql(
@@ -96,6 +105,9 @@ pub(super) fn filter_sql(
     schema: &SchemaRef,
     session: &dyn Session,
 ) -> Result<Expr> {
+    if sql.len() > 64 * 1024 {
+        return plan_err!("Lake search filter_sql exceeds 64 KiB");
+    }
     let ast = DFParser::parse_sql_into_expr(sql)
         .map_err(|err| plan_datafusion_err!("Invalid lake search filter_sql: {err}"))?;
     if ast.alias.is_some() {
@@ -156,7 +168,28 @@ pub(super) fn filter_sql(
             Ok(Transformed::yes(changed))
         })?
         .data;
-    filter::normalize(&expr, schema)
+    filter::normalize(&boolean_predicates(expr, schema), schema)
+}
+
+fn boolean_predicates(expr: Expr, schema: &SchemaRef) -> Expr {
+    match expr {
+        Expr::Column(ref column)
+            if schema
+                .field_with_name(&column.name)
+                .is_ok_and(|field| field.data_type() == &DataType::Boolean) =>
+        {
+            expr.eq(Expr::Literal(ScalarValue::Boolean(Some(true)), None))
+        }
+        Expr::BinaryExpr(mut binary)
+            if matches!(binary.op, Operator::And | Operator::Or) =>
+        {
+            binary.left = Box::new(boolean_predicates(*binary.left, schema));
+            binary.right = Box::new(boolean_predicates(*binary.right, schema));
+            Expr::BinaryExpr(binary)
+        }
+        Expr::Not(inner) => Expr::Not(Box::new(boolean_predicates(*inner, schema))),
+        other => other,
+    }
 }
 
 fn type_sql_literal(column: &Expr, literal: &mut Expr, schema: &SchemaRef) -> bool {

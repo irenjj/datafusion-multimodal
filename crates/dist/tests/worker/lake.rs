@@ -31,6 +31,8 @@ use super::*;
 mod backfill_tests;
 #[path = "lake/bindings.rs"]
 mod bindings;
+#[path = "lake/search.rs"]
+mod search;
 
 const IDS: [i32; 5] = [42, 7, 81, 15, 9];
 const VISIBLE_IDS: [i32; 3] = [7, 9, 42];
@@ -96,7 +98,7 @@ fn lake_index_cli_validates_fts_options_before_opening_storage() -> Result<()> {
 }
 
 #[test]
-fn paimon_s3_binding_fails_closed_before_registering_storage() -> Result<()> {
+fn paimon_s3_binding_rejects_disallowed_http_without_leaking_settings() -> Result<()> {
     let output = worker()
         .args([
             "plan",
@@ -107,13 +109,17 @@ fn paimon_s3_binding_fails_closed_before_registering_storage() -> Result<()> {
             "--paimon-table",
             "t=s3://fixture/table",
         ])
-        .env("AWS_ENDPOINT", "http://private.example:8999")
+        .env("AWS_ENDPOINT_URL_S3", "http://private.example:8999")
+        .env("AWS_ALLOW_HTTP", "false")
+        .env("AWS_ACCESS_KEY_ID", "fixture-key")
         .env("AWS_SECRET_ACCESS_KEY", "fixture-secret")
         .output()?;
-    assert_failure(
-        &output,
-        "Paimon table bindings currently require a local path",
-    );
+    let expected = if cfg!(feature = "s3") {
+        "An HTTP Paimon S3 endpoint requires allow_http"
+    } else {
+        "S3 object store URLs require the s3 feature"
+    };
+    assert_failure(&output, expected);
     let detail = String::from_utf8_lossy(&output.stderr);
     assert!(!detail.contains("private.example") && !detail.contains("fixture-secret"));
     Ok(())

@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 use tempfile::tempdir;
 
-use super::{Result, input_files, successful, worker};
+use super::{Result, input_files, query_stage, successful, worker};
 
 fn plan(input: &Path, root: &Path, job: &Path, sql: &str) -> Command {
     let mut command = worker();
@@ -67,7 +67,7 @@ fn expect_failure(command: &mut Command, diagnostic: &str) -> Result<()> {
     Ok(())
 }
 
-fn execute_job(job: &Path, spec: &Value) -> Result<Value> {
+pub(super) fn execute_job(job: &Path, spec: &Value) -> Result<Value> {
     successful(command("start-dag", job).output()?);
     let mut published = Value::Null;
     for stage in spec["dag"]["stages"].as_array().unwrap() {
@@ -80,6 +80,70 @@ fn execute_job(job: &Path, spec: &Value) -> Result<Value> {
             serde_json::from_slice(&successful(finalize(job, stage_id).output()?))?;
     }
     Ok(published)
+}
+
+#[cfg(all(feature = "ai", feature = "lake"))]
+#[test]
+fn dag_llm_preserves_direct_lance_scan_assignments() -> Result<()> {
+    let dir = tempdir()?;
+    let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lance");
+    let root = dir.path().join("output");
+    let job = dir.path().join("dag.json");
+    let sql = "SELECT llm(CAST(id AS VARCHAR), 'mock', '{}') AS result FROM t";
+    successful(
+        worker()
+            .args(["plan-dag", "--workers", "4", "--sql", sql, "--lance-table"])
+            .arg(format!("t={}", input.display()))
+            .arg("--output-root")
+            .arg(&root)
+            .arg("--out")
+            .arg(&job)
+            .output()?,
+    );
+    let spec: Value = serde_json::from_slice(&fs::read(&job)?)?;
+    assert!(spec["dag"]["stages"][0]["task_count"].as_u64().unwrap() > 1);
+    let result = execute_job(&job, &spec)?;
+    assert_eq!(result["manifest"]["dlq_rows"], 0);
+    assert_eq!(
+        query_stage(
+            &root,
+            "SELECT COUNT(*) AS n, COUNT(result) AS accepted FROM data"
+        )?,
+        [json!({"n": 7, "accepted": 7})]
+    );
+    Ok(())
+}
+
+#[test]
+fn spark_overlap_round_trips_through_dag_and_semi_join_keeps_its_scope() -> Result<()> {
+    let dir = tempdir()?;
+    let input = dir.path().join("input");
+    input_files(&input)?;
+    let root = dir.path().join("output");
+    let job = dir.path().join("dag.json");
+    let invalid = "SELECT l.id FROM t l LEFT SEMI JOIN t r ON l.id = r.id WHERE r.id = 7";
+    expect_failure(
+        plan(&input, &root, &job, invalid).args(["--input-dialect", "spark"]),
+        "r.id",
+    )?;
+    let explicit = "SELECT l.id, arrays_overlap(array(l.id, NULL), array(7)) AS hit
+                    FROM t l LEFT SEMI JOIN t r ON l.id = r.id AND r.id > 0 ORDER BY l.id";
+    successful(
+        plan(&input, &root, &job, explicit)
+            .args(["--input-dialect", "spark"])
+            .output()?,
+    );
+    let document = serde_json::from_slice(&fs::read(&job)?)?;
+    let result = execute_job(&job, &document)?;
+    assert_eq!(result["manifest"]["output_rows"], 2);
+    assert_eq!(
+        query_stage(&root, "SELECT * FROM data ORDER BY id")?,
+        [
+            json!({"id": 7, "hit": true}),
+            json!({"id": 11, "hit": null}),
+        ]
+    );
+    Ok(())
 }
 
 #[test]
@@ -277,13 +341,67 @@ fn dag_lake_rebuilds_pinned_sources_across_worker_processes() -> Result<()> {
                 "--sql",
                 "SELECT * FROM t",
                 "--paimon-table",
-                "t=s3://fixture/path",
+                "t=s3://user:fixture-secret@fixture/path",
             ])
             .arg("--output-root")
             .arg(dir.path().join("remote"))
             .arg("--out")
             .arg(dir.path().join("remote.json")),
-        "Paimon table bindings currently require a local path",
+        "Object store URLs cannot contain embedded credentials",
     )?;
+    Ok(())
+}
+
+#[cfg(feature = "lake")]
+#[test]
+fn dag_lake_residuals_preserve_projection_and_limit() -> Result<()> {
+    let dir = tempdir()?;
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let cases: [(&str, &str, &[i32]); 4] = [
+        (
+            "lance",
+            "SELECT id FROM t WHERE id > 7 AND caption LIKE 'clay%' LIMIT 1",
+            &[88],
+        ),
+        (
+            "lance",
+            "SELECT id FROM t WHERE id > 7 AND (caption LIKE '%dust%' OR id = 9)
+             ORDER BY id LIMIT 2",
+            &[9, 16],
+        ),
+        (
+            "paimon",
+            "SELECT id FROM t WHERE id > 7 AND part LIKE 'c%' LIMIT 1",
+            &[99],
+        ),
+        (
+            "paimon",
+            "SELECT id FROM t WHERE id > 7 AND (NOT (part LIKE 'a%' OR id = 43) OR id = 9)
+             ORDER BY id LIMIT 2",
+            &[9, 42],
+        ),
+    ];
+    for (case, (source, sql, expected)) in cases.into_iter().enumerate() {
+        let root = dir.path().join(format!("out-{case}"));
+        let job = dir.path().join(format!("job-{case}.json"));
+        successful(
+            worker()
+                .args(["plan-dag", "--sql", sql, &format!("--{source}-table")])
+                .arg(format!("t={}", fixtures.join(source).display()))
+                .arg("--output-root")
+                .arg(&root)
+                .arg("--out")
+                .arg(&job)
+                .output()?,
+        );
+        let spec: Value = serde_json::from_slice(&fs::read(&job)?)?;
+        assert_eq!(spec["lake"], true);
+        assert!(spec["dag"]["stages"][0]["task_count"].as_u64().unwrap() > 1);
+        let published = execute_job(&job, &spec)?;
+        assert_eq!(published["manifest"]["output_rows"], expected.len());
+        let rows = query_stage(&root, "SELECT * FROM data ORDER BY id")?;
+        let expected: Vec<_> = expected.iter().map(|id| json!({"id":id})).collect();
+        assert_eq!(rows, expected, "{sql}");
+    }
     Ok(())
 }

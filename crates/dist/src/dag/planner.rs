@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+mod relations;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -29,12 +31,16 @@ use datafusion::physical_plan::{
     empty::EmptyExec,
     execution_plan::{Boundedness, InvariantLevel},
     filter::{FilterExec, FilterExecBuilder},
-    joins::{HashJoinExec, PartitionMode},
+    joins::{HashJoinExec, NestedLoopJoinExec, PartitionMode},
     limit::{GlobalLimitExec, LocalLimitExec},
     projection::ProjectionExec,
     repartition::RepartitionExec,
     sorts::{sort::SortExec, sort_preserving_merge::SortPreservingMergeExec},
+    union::{InterleaveExec, UnionExec},
+    windows::{BoundedWindowAggExec, WindowAggExec},
 };
+#[cfg(feature = "lake")]
+use datafusion_lake::search::{SearchCandidatesExec, SearchMergeExec};
 use datafusion_proto::physical_plan::PhysicalProtoConverterExtension;
 
 use crate::fingerprint::plan_fingerprint;
@@ -65,6 +71,7 @@ pub fn plan_dag(
     let dynamic_filter_ids = collect_runtime_filters(plan)?;
     let mut planner = Planner {
         stages: Vec::new(),
+        workers: options.workers,
         registry: &codecs.physical,
         wire_codec: DistPhysicalCodec::new(registry),
         dynamic_filter_ids,
@@ -96,6 +103,7 @@ pub(super) fn validate_limits(options: DagOptions) -> Result<()> {
 
 struct Planner<'a> {
     stages: Vec<DagStage>,
+    workers: usize,
     registry: &'a DistExtensionRegistry,
     wire_codec: DistPhysicalCodec,
     dynamic_filter_ids: HashSet<u64>,
@@ -143,6 +151,41 @@ impl Planner<'_> {
         }
         if let Some(join) = plan.downcast_ref::<HashJoinExec>() {
             return self.join(plan, join);
+        }
+
+        if let Some(join) = plan.downcast_ref::<NestedLoopJoinExec>() {
+            return self.nested_loop_join(plan, join);
+        }
+        if let Some(window) = plan.downcast_ref::<BoundedWindowAggExec>() {
+            if window.state_observer().is_some() {
+                return not_impl_err!("DAG cannot transport a window state observer");
+            }
+            return self.window(window.input(), window.window_expr(), true);
+        }
+        if let Some(window) = plan.downcast_ref::<WindowAggExec>() {
+            return self.window(window.input(), window.window_expr(), false);
+        }
+        if plan.is::<UnionExec>() || plan.is::<InterleaveExec>() {
+            return self.union(plan);
+        }
+
+        #[cfg(feature = "lake")]
+        {
+            if plan.is::<SearchCandidatesExec>() {
+                return Ok(Arc::clone(plan));
+            }
+            if let Some(search) = plan.downcast_ref::<SearchMergeExec>() {
+                let input = self.lower(search.children()[0])?;
+                let input = if partitions(input.as_ref()) > 1 {
+                    self.gather(&input, InputMode::Buckets)?
+                } else {
+                    input
+                };
+                return Arc::clone(plan).replace_children(
+                    vec![input],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                );
+            }
         }
 
         if let Some(source) = plan.downcast_ref::<DataSourceExec>() {

@@ -30,6 +30,7 @@ use crate::{
 
 mod backfill;
 mod index;
+mod search;
 mod storage_error;
 
 pub(crate) use backfill::backfill_order;
@@ -40,7 +41,7 @@ pub use backfill::{
 pub use index::{LanceIndexKind, build_lance_index};
 
 impl DistCodecs {
-    /// Register the Lake scan and split codecs for both planning and execution.
+    /// Register the Lake scan, search and split codecs for both planning and execution.
     ///
     /// Worker sessions can register a
     /// [`LakeRuntimeConfig`](datafusion_lake::dist::LakeRuntimeConfig) to supply
@@ -53,6 +54,7 @@ impl DistCodecs {
     /// ```
     pub fn with_lake(mut self) -> Result<Self> {
         self.physical.register(Arc::new(LakeScanCodec))?;
+        self.physical.register(Arc::new(search::LakeSearchCodec))?;
         self.file_extensions.register(Arc::new(LakeSplitCodec))?;
         Ok(self)
     }

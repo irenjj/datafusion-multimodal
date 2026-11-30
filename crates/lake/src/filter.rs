@@ -5,16 +5,40 @@
 use arrow::datatypes::{DataType, Schema};
 use datafusion_common::{Column, DataFusionError, Result, ScalarValue, not_impl_err};
 use datafusion_expr::expr::{BinaryExpr, InList};
-use datafusion_expr::{Expr, Operator};
+use datafusion_expr::{Expr, Operator, TableProviderFilterPushDown};
 use paimon::spec::{Datum, Predicate, PredicateBuilder, PredicateOperator};
 
 pub(crate) fn normalize(expr: &Expr, schema: &Schema) -> Result<Expr> {
+    normalize_filter(expr, schema, FilterUse::Prefilter)
+}
+
+pub(crate) fn normalize_scan(expr: &Expr, schema: &Schema) -> Result<Expr> {
+    normalize_filter(expr, schema, FilterUse::TableScan)
+}
+
+pub(crate) fn pushdown<T>(translation: Result<T>) -> Result<TableProviderFilterPushDown> {
+    match translation {
+        Ok(_) => Ok(TableProviderFilterPushDown::Exact),
+        Err(DataFusionError::NotImplemented(_)) => {
+            Ok(TableProviderFilterPushDown::Unsupported)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FilterUse {
+    TableScan,
+    Prefilter,
+}
+
+fn normalize_filter(expr: &Expr, schema: &Schema, usage: FilterUse) -> Result<Expr> {
     let normalized = match expr {
         Expr::BinaryExpr(binary) if matches!(binary.op, Operator::And | Operator::Or) => {
             Expr::BinaryExpr(BinaryExpr::new(
-                Box::new(normalize(&binary.left, schema)?),
+                Box::new(normalize_filter(&binary.left, schema, usage)?),
                 binary.op,
-                Box::new(normalize(&binary.right, schema)?),
+                Box::new(normalize_filter(&binary.right, schema, usage)?),
             ))
         }
         Expr::BinaryExpr(binary) => {
@@ -32,7 +56,7 @@ pub(crate) fn normalize(expr: &Expr, schema: &Schema) -> Result<Expr> {
             Expr::BinaryExpr(BinaryExpr::new(
                 Box::new(column),
                 op,
-                Box::new(literal(value, data_type)?),
+                Box::new(literal(value, data_type, usage)?),
             ))
         }
         Expr::InList(in_list) if !in_list.list.is_empty() => {
@@ -40,7 +64,7 @@ pub(crate) fn normalize(expr: &Expr, schema: &Schema) -> Result<Expr> {
             let list = in_list
                 .list
                 .iter()
-                .map(|arg| literal(arg, data_type))
+                .map(|arg| literal(arg, data_type, usage))
                 .collect::<Result<Vec<_>>>()?;
             Expr::InList(InList::new(Box::new(column), list, in_list.negated))
         }
@@ -48,7 +72,16 @@ pub(crate) fn normalize(expr: &Expr, schema: &Schema) -> Result<Expr> {
         Expr::IsNotNull(inner) => {
             Expr::IsNotNull(Box::new(scalar_column(inner, schema)?.0))
         }
-        Expr::Not(inner) => Expr::Not(Box::new(normalize(inner, schema)?)),
+        Expr::Not(inner) => Expr::Not(Box::new(normalize_filter(inner, schema, usage)?)),
+        Expr::Column(_) if matches!(usage, FilterUse::TableScan) => {
+            let (column, data_type) = scalar_column(expr, schema)?;
+            if *data_type != DataType::Boolean {
+                return Err(unsupported(expr));
+            }
+            // DataFusion simplifies boolean comparisons and singleton IN lists
+            // to a bare column. Equality preserves UNKNOWN on null input.
+            column.eq(Expr::Literal(ScalarValue::Boolean(Some(true)), None))
+        }
         Expr::Literal(ScalarValue::Boolean(_), _) => expr.clone(),
         _ => return Err(unsupported(expr)),
     };
@@ -86,10 +119,18 @@ fn scalar_column<'a>(expr: &Expr, schema: &'a Schema) -> Result<(Expr, &'a DataT
     Ok((Expr::Column(Column::from_name(&column.name)), data_type))
 }
 
-fn literal(expr: &Expr, data_type: &DataType) -> Result<Expr> {
+fn literal(expr: &Expr, data_type: &DataType, usage: FilterUse) -> Result<Expr> {
     let Expr::Literal(value, _) = expr else {
         return Err(unsupported(expr));
     };
+    // Lance's float rewrite orders both NaN signs above finite values.
+    // DataFusion's comparisons preserve the NaN sign in Arrow's total order.
+    // Paimon also excludes floating-point comparison literals from translation.
+    if matches!(usage, FilterUse::TableScan)
+        && matches!(data_type, DataType::Float32 | DataType::Float64)
+    {
+        return Err(unsupported(expr));
+    }
     let value = if &value.data_type() == data_type {
         value.clone()
     } else if value.is_null()

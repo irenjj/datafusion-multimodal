@@ -11,7 +11,6 @@ use std::sync::Arc;
 use datafusion::common::{Result, TableReference, plan_datafusion_err, plan_err};
 use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::datasource::source::DataSourceExec;
-#[cfg(feature = "ai")]
 use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::SQLOptions;
 use datafusion::execution::object_store::ObjectStoreUrl;
@@ -26,8 +25,9 @@ use datafusion_ai::llm::{OpenAiHttpBackend, OpenAiHttpConfig};
 #[cfg(feature = "ai")]
 use datafusion_ai::{ObjectStoreMediaResolver, SessionStateBuilderAiExt};
 use datafusion_dist::{
-    DistCodecs, LocalWorker, ParquetSplitSink, SinkOptions, Split, StageOutputReader,
-    StagePlan, split_plan_for_distribution_with_codecs,
+    DistCodecs, InputDialect, LocalWorker, ParquetSplitSink, SinkOptions, Split,
+    StageOutputReader, StagePlan, split_plan_for_distribution_with_codecs,
+    sql_with_input_dialect,
 };
 #[cfg(feature = "ai")]
 use datafusion_dist::{DistExtensionRegistry, LlmExecCodec};
@@ -35,10 +35,13 @@ use datafusion_dist::{DistExtensionRegistry, LlmExecCodec};
 use datafusion_dist::{LanceBackfillJob, LanceIndexKind};
 #[cfg(all(feature = "lake", feature = "ai"))]
 use datafusion_lake::LakeMediaResolver;
+#[cfg(all(feature = "lake", feature = "s3"))]
+use datafusion_lake::paimon_storage::PaimonStorageConfig;
 #[cfg(feature = "lake")]
 use datafusion_lake::{
-    LakeObjectStores, LakeTableOptions, LanceReadOnlyTable, PaimonReadOnlyTable,
-    backfill::BackfillReceipt, dist::LakeRuntimeConfig,
+    LakeObjectStores, LakeSearchCatalog, LakeTableOptions, LanceReadOnlyTable,
+    PaimonReadOnlyTable, backfill::BackfillReceipt, dist::LakeRuntimeConfig,
+    hybrid_search_function, paimon_storage::PaimonStorageConfigs, vector_search_function,
 };
 #[cfg(feature = "lake")]
 use lance::dataset::builder::DatasetBuilder;
@@ -51,10 +54,14 @@ use url::{ParseError, Position, Url};
 const SCHEMA: &str = "df-stage-job-v1";
 const PROVIDERS_ENV: &str = "DF_DIST_LLM_PROVIDERS";
 
+type TableBinding<'a> = (&'static str, &'a str, Location, Option<u64>);
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PlanningOptions {
     pub(super) sql: String,
+    #[serde(default)]
+    pub(super) input_dialect: InputDialect,
     #[serde(default)]
     pub(super) tables: Vec<String>,
     #[serde(default)]
@@ -248,12 +255,19 @@ impl PlanningOptions {
         let lake = self.lake();
         let ctx = session(lake, dag_workers)?;
         let bindings = self.bindings(&ctx)?;
+        #[cfg(feature = "lake")]
+        let paimon_storage =
+            paimon_storage(bindings.iter().any(|(flag, _, source, _)| {
+                *flag == "--paimon-table" && source.0.scheme() == "s3"
+            }))?;
         for origin in &*input_stores {
             Location::parse(origin)?.register(&ctx)?;
         }
         #[cfg(feature = "lake")]
         let mut lance_bindings = Vec::new();
-        for (flag, name, source) in bindings {
+        for (flag, name, source, version) in bindings {
+            #[cfg(not(feature = "lake"))]
+            let _ = version;
             source.register_input(&ctx, input_stores)?;
             match flag {
                 "--table" => {
@@ -265,13 +279,14 @@ impl PlanningOptions {
                     .await?;
                 }
                 #[cfg(feature = "lake")]
-                "--lance-table" => lance_bindings.push((name, source)),
+                "--lance-table" => lance_bindings.push((name, source, version)),
                 #[cfg(feature = "lake")]
                 "--paimon-table" => {
-                    let table = PaimonReadOnlyTable::open_path(
+                    let table = PaimonReadOnlyTable::open_path_with_storage(
                         source.0.as_str(),
                         None,
                         &LakeTableOptions::default(),
+                        &paimon_storage,
                     )
                     .await?;
                     ctx.register_table(name, Arc::new(table))?;
@@ -290,28 +305,34 @@ impl PlanningOptions {
         #[cfg(feature = "lake")]
         if lake {
             let stores = lake_object_stores(&ctx, input_stores)?;
-            register_lake_runtime(&ctx, &stores);
-            for (name, source) in lance_bindings {
-                let table = LanceReadOnlyTable::open_with_stores(
-                    source.0.as_str(),
-                    None,
-                    &LakeTableOptions::default(),
-                    &stores,
-                )
-                .await?;
-                ctx.register_table(name, Arc::new(table))?;
+            register_lake_runtime(&ctx, &stores, paimon_storage);
+            let catalog = Arc::new(LakeSearchCatalog::distributed_lance());
+            for (name, source, version) in lance_bindings {
+                let table = Arc::new(
+                    LanceReadOnlyTable::open_with_stores(
+                        source.0.as_str(),
+                        version,
+                        &LakeTableOptions::default(),
+                        &stores,
+                    )
+                    .await?,
+                );
+                catalog.register(name, Arc::clone(&table).into())?;
+                ctx.register_table(name, table)?;
             }
+            ctx.register_udtf(
+                "vector_search",
+                vector_search_function(Arc::clone(&catalog)),
+            );
+            ctx.register_udtf("hybrid_search", hybrid_search_function(catalog));
         }
-        ctx.sql_with_options(&self.sql, read_only_sql())
+        sql_with_input_dialect(&ctx, &self.sql, self.input_dialect, read_only_sql())
             .await?
             .create_physical_plan()
             .await
     }
 
-    fn bindings(
-        &self,
-        ctx: &SessionContext,
-    ) -> Result<Vec<(&'static str, &str, Location)>> {
+    fn bindings(&self, ctx: &SessionContext) -> Result<Vec<TableBinding<'_>>> {
         let config = ctx.state();
         let catalog = &config.config_options().catalog;
         let groups = [
@@ -333,14 +354,12 @@ impl PlanningOptions {
                 if !names.insert(reference) {
                     return plan_err!("Duplicate table name in {flag}");
                 }
-                if flag == "--paimon-table"
-                    && Url::parse(path).is_ok_and(|url| url.scheme() != "file")
-                {
-                    return plan_err!(
-                        "Paimon table bindings currently require a local path or file:// URI"
-                    );
-                }
-                bindings.push((flag, name, Location::parse(path)?));
+                let (path, version) = if flag == "--lance-table" {
+                    lance_snapshot(path)?
+                } else {
+                    (path, None)
+                };
+                bindings.push((flag, name, Location::parse(path)?, version));
             }
         }
         if bindings.is_empty() {
@@ -349,6 +368,17 @@ impl PlanningOptions {
             );
         }
         Ok(bindings)
+    }
+}
+
+fn lance_snapshot(path: &str) -> Result<(&str, Option<u64>)> {
+    let Some((path, value)) = path.rsplit_once("#version=") else {
+        return Ok((path, None));
+    };
+    let version = value.parse::<u64>().ok().filter(|&version| version > 0);
+    match version {
+        Some(version) => Ok((path, Some(version))),
+        None => plan_err!("Lance table #version requires a positive dataset version"),
     }
 }
 
@@ -365,6 +395,7 @@ pub(super) fn table_binding<'a>(
 pub(super) async fn query_stage(
     root: &str,
     sql: &str,
+    input_dialect: InputDialect,
 ) -> Result<datafusion::dataframe::DataFrame> {
     #[cfg(feature = "ai")]
     let ctx = datafusion_ai::session_context_with_ai();
@@ -375,7 +406,7 @@ pub(super) async fn query_stage(
     let stage = location.open_stage(&ctx).await?;
     ctx.register_table("data", stage.data_table())?;
     ctx.register_table("dlq", stage.dlq_table())?;
-    ctx.sql_with_options(sql, read_only_sql()).await
+    sql_with_input_dialect(&ctx, sql, input_dialect, read_only_sql()).await
 }
 
 #[cfg(feature = "lake")]
@@ -448,7 +479,9 @@ pub(super) async fn build_lance_index(
 }
 
 #[cfg(feature = "lake")]
-fn connect_lake(locations: &[&Location]) -> Result<(SessionContext, LakeObjectStores)> {
+pub(super) fn connect_lake(
+    locations: &[&Location],
+) -> Result<(SessionContext, LakeObjectStores)> {
     let ctx = SessionContext::new();
     let mut origins = BTreeSet::new();
     for location in locations {
@@ -475,9 +508,14 @@ fn lake_object_stores(
 }
 
 #[cfg(feature = "lake")]
-fn register_lake_runtime(ctx: &SessionContext, stores: &LakeObjectStores) {
+fn register_lake_runtime(
+    ctx: &SessionContext,
+    stores: &LakeObjectStores,
+    paimon_storage: PaimonStorageConfigs,
+) {
     LakeRuntimeConfig::default()
         .with_object_stores(stores.clone())
+        .with_paimon_storage(paimon_storage)
         .with_lance_builder(|uri| {
             let source = Location::parse(uri)?;
             if source.0.scheme() != "file" {
@@ -489,6 +527,67 @@ fn register_lake_runtime(ctx: &SessionContext, stores: &LakeObjectStores) {
             Ok(DatasetBuilder::from_uri(source.0.as_str()))
         })
         .register(ctx.state_ref().write().config_mut());
+}
+
+#[cfg(feature = "lake")]
+fn paimon_storage(has_s3_inputs: bool) -> Result<PaimonStorageConfigs> {
+    let mut storage = PaimonStorageConfigs::default();
+    if has_s3_inputs {
+        bind_paimon_s3(&mut storage)?;
+    }
+    Ok(storage)
+}
+
+#[cfg(all(feature = "lake", feature = "s3"))]
+fn bind_paimon_s3(storage: &mut PaimonStorageConfigs) -> Result<()> {
+    let first_set = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| env(name).transpose())
+            .transpose()
+    };
+    // Only the table URI and snapshot are portable. FileIO is assembled from
+    // the local process environment on the planner and on every worker.
+    storage.register(
+        "s3",
+        PaimonStorageConfig {
+            endpoint: first_set(&[
+                "AWS_ENDPOINT_URL_S3",
+                "AWS_ENDPOINT_URL",
+                "AWS_ENDPOINT",
+            ])?,
+            region: first_set(&["AWS_REGION", "AWS_DEFAULT_REGION"])?,
+            // Missing credentials are an error when opening a Paimon table.
+            // Other S3 inputs may use object_store's own provider chain.
+            access_key_id: env("AWS_ACCESS_KEY_ID")?.unwrap_or_default(),
+            secret_access_key: env("AWS_SECRET_ACCESS_KEY")?.unwrap_or_default(),
+            session_token: first_set(&[
+                "AWS_SESSION_TOKEN",
+                "AWS_TOKEN",
+                "AWS_SECURITY_TOKEN",
+            ])?,
+            path_style: !s3_bool("AWS_VIRTUAL_HOSTED_STYLE_REQUEST")?,
+            allow_http: s3_bool("AWS_ALLOW_HTTP")?,
+        },
+    )
+}
+
+#[cfg(all(feature = "lake", not(feature = "s3")))]
+fn bind_paimon_s3(_storage: &mut PaimonStorageConfigs) -> Result<()> {
+    plan_err!("S3 Paimon table bindings require the s3 feature")
+}
+
+#[cfg(all(feature = "lake", feature = "s3"))]
+fn s3_bool(name: &str) -> Result<bool> {
+    match env(name)?
+        .as_deref()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("1" | "true" | "on" | "yes" | "y") => Ok(true),
+        None | Some("0" | "false" | "off" | "no" | "n") => Ok(false),
+        Some(_) => plan_err!("{name} must be a boolean"),
+    }
 }
 
 fn read_only_sql() -> SQLOptions {
@@ -724,7 +823,11 @@ pub(super) fn worker_context(
     }
     #[cfg(feature = "lake")]
     if lake {
-        register_lake_runtime(&ctx, &lake_object_stores(&ctx, input_stores)?);
+        register_lake_runtime(
+            &ctx,
+            &lake_object_stores(&ctx, input_stores)?,
+            paimon_storage(!input_stores.is_empty())?,
+        );
     }
     Ok(ctx)
 }
@@ -765,12 +868,14 @@ fn session(lake: bool, dag_workers: Option<usize>) -> Result<SessionContext> {
             .with_config(config)
             .with_runtime_env(runtime)
             .with_ai_registry(llm_registry()?);
-        Ok(SessionContext::new_with_state(builder.build()))
+        super::business_udf::build_session(builder)
     }
     #[cfg(not(feature = "ai"))]
     {
         let _ = lake;
-        Ok(SessionContext::new_with_config(config))
+        super::business_udf::build_session(
+            SessionStateBuilder::new_with_default_features().with_config(config),
+        )
     }
 }
 
@@ -784,10 +889,12 @@ pub(super) fn codecs() -> Result<DistCodecs> {
     };
     #[cfg(feature = "lake")]
     let codecs = codecs.with_lake()?;
+    #[cfg(feature = "business-udf")]
+    let codecs = codecs.with_business_udfs()?;
     Ok(codecs)
 }
 
-#[cfg(feature = "ai")]
+#[cfg(any(feature = "ai", all(feature = "lake", feature = "s3")))]
 fn env(name: &str) -> Result<Option<String>> {
     match std::env::var(name) {
         Ok(value) => Ok(Some(value)),
@@ -948,7 +1055,7 @@ mod s3_tests {
         let input_stores = BTreeSet::from([location.origin().to_owned()]);
         let stores = lake_object_stores(&ctx, &input_stores)?;
         assert!(Arc::ptr_eq(&store, &stores.resolve(&location.0).unwrap()));
-        register_lake_runtime(&ctx, &stores);
+        register_lake_runtime(&ctx, &stores, PaimonStorageConfigs::default());
         let rows = RecordBatch::try_from_iter([(
             "id",
             Arc::new(Int32Array::from(vec![7, 3])) as _,

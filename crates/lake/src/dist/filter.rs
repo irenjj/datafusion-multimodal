@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum ScanFilter {
+pub(crate) enum ScanFilter {
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
     Not(Box<Self>),
@@ -29,7 +29,7 @@ pub(super) enum ScanFilter {
 }
 
 impl ScanFilter {
-    pub(super) fn from_expr(expr: &Expr) -> Result<Self> {
+    pub(crate) fn from_expr(expr: &Expr) -> Result<Self> {
         Self::from_expr_at_depth(expr, 0)
     }
 
@@ -66,7 +66,7 @@ impl ScanFilter {
         })
     }
 
-    pub(super) fn into_expr(self) -> Expr {
+    pub(crate) fn into_expr(self) -> Expr {
         let column = |name| Expr::Column(Column::from_name(name));
         match self {
             Self::And(left, right) => left.into_expr().and(right.into_expr()),
@@ -105,7 +105,7 @@ fn column_name(expr: &Expr) -> Result<String> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Comparison {
+pub(crate) enum Comparison {
     Eq,
     NotEq,
     Lt,
@@ -145,7 +145,7 @@ impl From<Comparison> for Operator {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum Literal {
+pub(crate) enum Literal {
     Boolean(Option<bool>),
     Int8(Option<i8>),
     Int16(Option<i16>),

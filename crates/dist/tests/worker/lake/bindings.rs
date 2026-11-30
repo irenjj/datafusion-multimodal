@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
+use datafusion::arrow::array::Float64Array;
 use datafusion_lake::{
     LakeSearchCatalog, LakeTableOptions, LanceReadOnlyTable, RequiredIndexSpec,
     hybrid_search_function, vector_search_function,
@@ -15,6 +16,40 @@ fn fixture_path(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(name)
+}
+
+#[tokio::test]
+async fn lance_float_comparisons_preserve_datafusion_semantics() -> Result<()> {
+    let directory = tempdir()?;
+    let dataset = directory.path().join("float.lance");
+    let batch = RecordBatch::try_from_iter([
+        ("id", Arc::new(Int32Array::from(vec![1, 2, 3, 4, 5])) as _),
+        (
+            "score",
+            Arc::new(Float64Array::from(vec![
+                Some(-0.0),
+                Some(0.0),
+                Some(-f64::NAN),
+                None,
+                Some(-1.0),
+            ])) as _,
+        ),
+    ])?;
+    InsertBuilder::new(dataset.to_str().unwrap())
+        .execute(vec![batch])
+        .await?;
+    let output = directory.path().join("filtered");
+    run_local(
+        &dataset,
+        &output,
+        "SELECT id FROM source WHERE score < CAST(0 AS DOUBLE)",
+        &[],
+    )?;
+    assert_eq!(
+        query_stage(&output, "SELECT * FROM data ORDER BY id")?,
+        [json!({"id":3}), json!({"id":5})]
+    );
+    Ok(())
 }
 
 #[test]
