@@ -14,10 +14,13 @@ use datafusion_proto::physical_plan::{
 };
 use datafusion_proto::protobuf::{
     PhysicalExprNode, PhysicalPlanNode, physical_plan_node::PhysicalPlanType,
+    window_agg_exec_node::InputOrderMode as ProtoWindowOrderMode,
 };
 use prost::{Message, encoding::bytes};
 
 use crate::fingerprint::{encode_plan, encode_schema};
+
+use super::join::DagNestedLoopJoin;
 
 pub(super) struct DagProtoConverter;
 
@@ -40,8 +43,24 @@ impl PhysicalProtoConverterExtension for DagProtoConverter {
                 | Sort(_)
                 | CoalesceBatches(_)
                 | Filter(_)
-                | SortPreservingMerge(_),
+                | SortPreservingMerge(_)
+                | Union(_)
+                | Interleave(_),
             ) => self.default_proto_to_execution_plan(proto, ctx),
+            Some(Window(window)) => {
+                if window.window_expr.is_empty()
+                    || !matches!(
+                        window.input_order_mode,
+                        None | Some(ProtoWindowOrderMode::Sorted(_))
+                    )
+                {
+                    return plan_err!("Invalid DAG window template");
+                }
+                self.default_proto_to_execution_plan(proto, ctx)
+            }
+            Some(NestedLoopJoin(_)) => Ok(Arc::new(DagNestedLoopJoin::try_new(
+                self.default_proto_to_execution_plan(proto, ctx)?,
+            )?)),
             Some(Extension(extension)) if extension.plan_name.is_none() => {
                 self.default_proto_to_execution_plan(proto, ctx)
             }
@@ -122,12 +141,7 @@ pub(super) fn encode_stage_plan(plan: PhysicalPlanNode) -> Vec<u8> {
         Some(HashJoin(mut join)) => {
             child(1, join.left.take().map(|n| *n), &mut node);
             child(2, join.right.take().map(|n| *n), &mut node);
-            if let Some(mut filter) = join.filter.take() {
-                let mut encoded = Vec::new();
-                schema(3, filter.schema.take(), &mut encoded);
-                filter.encode_raw(&mut encoded);
-                bytes::encode(8, &encoded, &mut node);
-            }
+            join_filter(8, join.filter.take(), &mut node);
             join.dynamic_filter = None;
             join.encode_raw(&mut node);
             9
@@ -148,10 +162,28 @@ pub(super) fn encode_stage_plan(plan: PhysicalPlanNode) -> Vec<u8> {
             filter.encode_raw(&mut node);
             12
         }
+        Some(Window(mut window)) => {
+            child(1, window.input.take().map(|n| *n), &mut node);
+            window.encode_raw(&mut node);
+            15
+        }
+        Some(Union(union)) => {
+            children(1, union.inputs, &mut node);
+            19
+        }
+        Some(Interleave(interleave)) => {
+            children(1, interleave.inputs, &mut node);
+            26
+        }
+        Some(NestedLoopJoin(mut join)) => {
+            child(1, join.left.take().map(|n| *n), &mut node);
+            child(2, join.right.take().map(|n| *n), &mut node);
+            join_filter(4, join.filter.take(), &mut node);
+            join.encode_raw(&mut node);
+            22
+        }
         Some(Extension(mut extension)) => {
-            for input in std::mem::take(&mut extension.inputs) {
-                child(2, Some(input), &mut node);
-            }
+            children(2, std::mem::take(&mut extension.inputs), &mut node);
             extension.encode_raw(&mut node);
             18
         }
@@ -180,5 +212,24 @@ fn schema(
 ) {
     if let Some(schema) = schema {
         bytes::encode(tag, &encode_schema(schema), output);
+    }
+}
+
+fn children(tag: u32, nodes: Vec<PhysicalPlanNode>, output: &mut Vec<u8>) {
+    for node in nodes {
+        child(tag, Some(node), output);
+    }
+}
+
+fn join_filter(
+    tag: u32,
+    filter: Option<datafusion_proto::protobuf::JoinFilter>,
+    output: &mut Vec<u8>,
+) {
+    if let Some(mut filter) = filter {
+        let mut encoded = Vec::new();
+        schema(3, filter.schema.take(), &mut encoded);
+        filter.encode_raw(&mut encoded);
+        bytes::encode(tag, &encoded, output);
     }
 }

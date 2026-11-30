@@ -282,6 +282,38 @@ DIST_WORKER_DAG_E2E=/absolute/path/dist-worker \
   python3.10 -B -m unittest discover -s crates/dist/python -p test_dag.py -v
 ```
 
+### Window, union and non-equi join DAGs
+
+Partitioned windows colocate matching window keys and sort within each output
+partition. A window without partition keys uses one input partition. Window
+frames, ties and NULL placement follow DataFusion. Supply a tie-breaker to
+make row numbering deterministic when the window's order keys can tie.
+
+`UNION ALL` retains the multiplicity of every input. `UNION DISTINCT` uses
+an aggregate across all inputs. The worker can also interleave children
+that share a hash layout.
+
+A non-equi nested-loop join checks both committed input manifests before
+reading their Arrow IPC payloads. Each join permits up to 1,048,576 total
+input rows, 128 MiB of total IPC payload and 16,777,216 candidate row pairs.
+The candidate limit applies before evaluating the predicate or a downstream
+`LIMIT`. Each task also caps decoded Arrow input and output at 128 MiB per
+stream. These limits describe row counts and stream sizes.
+
+Each task that probes a partition independently can broadcast the build
+if the join does not emit deferred build rows and there are 2 to 64 probe
+partitions. The build can have up to 32,768 rows and 8 MiB of IPC payload
+and decoded Arrow data per task. One pass over the probe tasks can read
+up to 128 MiB of build IPC. Otherwise the join gathers both
+inputs, with only task 0 emitting rows when the layout reserved probe slots.
+Each attempt opens the same committed inputs and runs a fresh DataFusion
+join with a single probe partition.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist --all-features \
+  --test shuffle_dag -E 'test(relations::)'
+```
+
 ### Lake stage bindings
 
 Build `dist-worker` with `--features lake` to plan Lance and Paimon scans. Add `s3` for `s3://bucket/dataset.lance` and `ai-http` for HTTP inference. Use repeatable `--lance-table name=PATH_OR_URI` or `--paimon-table name=PATH_OR_URI` with `plan` or `run-local`. The Ray driver accepts both flags. For a daemon, send `plan` with an `options` object containing `sql`, optional `output_root` and `sink.row_key`, and any binding arrays `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, `paimon_tables`. Pass the returned stage job to `load_job` or write it as the stateless worker's job file.

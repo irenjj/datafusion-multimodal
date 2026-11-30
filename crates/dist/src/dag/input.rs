@@ -61,6 +61,12 @@ impl DagInput {
         }
     }
 
+    pub(super) fn reader(&self) -> Result<&ShuffleStageReader> {
+        self.reader.as_ref().ok_or_else(|| {
+            plan_datafusion_err!("Unbound DAG input from stage {}", self.source.0)
+        })
+    }
+
     pub(super) fn bind(
         &self,
         reader: &ShuffleStageReader,
@@ -145,9 +151,7 @@ impl ExecutionPlan for DagInput {
         if partition >= self.properties.output_partitioning().partition_count() {
             return exec_err!("Invalid DAG input partition {partition}");
         }
-        let Some(reader) = &self.reader else {
-            return exec_err!("Unbound DAG input from stage {}", self.source.0);
-        };
+        let reader = self.reader()?;
         if self.mode == InputMode::Winners {
             return Ok(reader.read(0, Some(partition)));
         }
