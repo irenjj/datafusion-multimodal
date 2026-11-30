@@ -247,7 +247,7 @@ class DistWorkerActor:
 class RayActorExecutor:
     """Dispatch at most one attempt per actor and confirm revocation before reuse."""
 
-    def __init__(self, ray, worker, timeout, create_actor, wait_ready, *, observe_attempts=False):
+    def __init__(self, ray, worker, timeout, create_actor, wait_ready, *, payload=None, observe_attempts=False):
         self.job_id = uuid4().hex
         self._ray = ray
         self._wait_ready = wait_ready
@@ -256,7 +256,7 @@ class RayActorExecutor:
         self._create_actor = create_actor
         self._observe_attempts = observe_attempts
         self._job = None
-        self._payload = ray.put(worker.payload)
+        self._payload = ray.put(worker.payload if payload is None else payload)
         self._tickets = itertools.count()
         self._actors = set()
         self._idle = deque()

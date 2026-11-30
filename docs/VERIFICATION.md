@@ -158,7 +158,11 @@ The input is one JSON object mapping environment names to strings. Include the w
 
 The driver puts the environment object into Ray's object store before planning. Actors and tasks receive a tuple containing its reference and pass the values to their child processes through the environment. Keep credentials out of the job submission runtime environment because Ray's agent can log it at INFO level. The driver discards raw daemon stderr and redacts configured values in reported errors. Stage jobs carry plans and store locations. In-memory-only credential handling requires Ray's object store and any spill or fallback storage to be memory-backed.
 
+For a job with an S3 Paimon input, the Ray environment payload excludes AWS settings. Provide them in the process environment on the coordinator and on each eligible worker node. The worker's local settings also serve other S3 inputs and outputs in that job.
+
 For a shared worker binary, pass its local path or command name. With `--worker s3://bucket/key`, the coordinator and each actor download the executable once using boto3 first and the AWS CLI as a fallback. The binary must run on both the coordinator and worker nodes. Actor mode is the default. `--pool-size` defaults to `--concurrency` and caps the number of one-CPU actors. Use `--execution-mode task` to run the stateless worker CLI per attempt, including compatibility with binaries built before `serve`.
+
+Use `--scheduling-strategy SPREAD` or `scheduling_strategy="SPREAD"` in the SDK to prefer Ray placement across nodes. This applies to worker actors and stateless tasks, including DAG execution. Omitting the setting uses Ray's default strategy. Verify placement with the job's finished tasks and their GCS node IDs.
 
 Each actor runs one split at a time in a resident `dist-worker serve` process. The daemon loads the stage once and reuses its runtime, object stores, and HTTP connection pools. A dedicated Tokio reactor thread keeps the clients active while the protocol thread waits on stdin. The coordinator uses a separate local daemon for the entire job's commits and finalization. On lease expiry the driver ignores the old receipt, revokes the attempt, and retries with the next attempt ID. Revocation kills and reaps a stuck daemon before reusing its slot. A replacement daemon loads the job again using the actor's existing executable. On Linux the daemon also receives a kill signal if its actor process dies.
 
@@ -198,6 +202,8 @@ GC rejects local symlink escapes for winner and candidate paths. Keep the filesy
 
 Add `crates/dist/python` to `PYTHONPATH` to use the SDK. `run_stage()` launches the Ray driver with the current Python interpreter and worker environment. It returns the metrics and winner paths from finalization. `StageResult.load()` accepts the same root as `query-stage`, and `StageResult.from_manifest()` accepts a specific manifest file or S3 object. Install `boto3` to load an S3 manifest. The result exposes only the selected paths, with absolute local paths or S3 URIs in split ID order. Storage engines open those paths directly.
 
+JSON decode failures report the source, location, byte length, and parser position when available. A complete invalid driver reply or manifest object fails immediately. Manifest GETs retry a bounded number of times for typed transport interruptions, truncated bodies, or temporary service responses. A retry after receiving an ETag is conditional on that ETag.
+
 ```python
 from stage_sdk import StageResult, run_stage
 
@@ -217,8 +223,8 @@ Pass `execution_mode`, `pool_size`, `max_global_inflight`, and `splits_per_minut
 ### Portable DAG worker and Ray
 
 Use one fresh output root per invocation and make the input and output stores
-available to every worker. Paimon table bindings require a shared local path or
-file URI. The coordinator and worker processes reconstruct S3 and Lake runtime
+available to every worker. Paimon table bindings accept shared paths and S3 URIs.
+The coordinator and worker processes reconstruct S3 and Lake runtime
 bindings from their environment. Job files carry store origins and pinned scan
 assignments.
 
@@ -284,11 +290,11 @@ DIST_WORKER_DAG_E2E=/absolute/path/dist-worker \
 
 ### Lake stage bindings
 
-Build `dist-worker` with `--features lake` to plan Lance and Paimon scans. Add `s3` for `s3://bucket/dataset.lance` and `ai-http` for HTTP inference. Use repeatable `--lance-table name=PATH_OR_URI` or `--paimon-table name=PATH_OR_URI` with `plan` or `run-local`. The Ray driver accepts both flags. For a daemon, send `plan` with an `options` object containing `sql`, optional `output_root` and `sink.row_key`, and any binding arrays `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, `paimon_tables`. Pass the returned stage job to `load_job` or write it as the stateless worker's job file.
+Build `dist-worker` with `--features lake` to plan Lance and Paimon scans. Add `s3` for S3 tables and `ai-http` for HTTP inference. Use repeatable `--lance-table name=PATH_OR_URI` or `--paimon-table name=PATH_OR_URI` with `plan`, `plan-dag`, or `run-local`. The Ray driver accepts both flags. For a daemon, send `plan` with an `options` object containing `sql`, optional `output_root` and `sink.row_key`, and any binding arrays `tables`, `stage_tables`, `stage_dlq_tables`, `lance_tables`, `paimon_tables`. Pass the returned stage job to `load_job` or write it as the stateless worker's job file.
 
 The Lance planner records S3 bucket origins. Workers rebuild the bucket bindings from the AWS environment before opening the recorded snapshot. Scans emit Blob references. Vision inference resolves those references through `LakeMediaResolver` when it needs the payload.
 
-Paimon bindings support local paths and `file://` URIs that every worker can read. The Lake scan template and split payload carry the table path, snapshot and schema identity in the existing stage-job format. Each worker opens its assigned splits using its local Lake runtime. Dist rejects remote Paimon bindings before opening storage. The pinned Paimon build enables filesystem and memory FileIO, and Lake's path opener constructs its own FileIO without a credential provider.
+Paimon bindings accept local paths, `file://` URIs, and credential-free `s3://bucket/table` URIs. The Lake scan template and split payload carry the table path, snapshot and schema identity. The planner pins the current snapshot and the worker reopens that snapshot using its own FileIO. For S3, each process reads `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and an optional `AWS_SESSION_TOKEN`. Endpoint precedence is `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`, then `AWS_ENDPOINT`. Region precedence is `AWS_REGION`, then `AWS_DEFAULT_REGION`. Path-style is the default. Set `AWS_VIRTUAL_HOSTED_STYLE_REQUEST=true` for virtual-hosted addressing. An HTTP endpoint requires `AWS_ALLOW_HTTP=true`.
 
 ### Lance backfill
 

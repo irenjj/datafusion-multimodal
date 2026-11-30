@@ -209,13 +209,33 @@ class PoolTests(unittest.TestCase):
         ray.cluster_resources.return_value = {"CPU": 8}
         worker = WorkerCli("worker", "SELECT id FROM t", ["t=input"], "job.json",
                            "output", payload={"OPENAI_API_KEY": "fixture-credential"})
-        args = SimpleNamespace(ray_address=None, timeout=5, concurrency=4, pool_size=2)
+        args = SimpleNamespace(ray_address=None, timeout=5, concurrency=4, pool_size=2,
+                               scheduling_strategy=None)
         with patch.dict(sys.modules, {"ray": ray}), ExitStack() as stack:
             _, _, limit = _actor_job(stack, worker, args)
             self.assertEqual(limit, 2)
         ray.put.assert_called_once_with(worker.payload)
         ray.remote.assert_called_once_with(
             num_cpus=1, max_concurrency=2, max_restarts=0, max_task_retries=0,
+        )
+
+    def test_actor_spread_keeps_paimon_aws_settings_at_the_execution_node(self):
+        ray = Mock()
+        ray.cluster_resources.return_value = {"CPU": 8}
+        worker = WorkerCli("worker", "SELECT id FROM p", (), "job.json", "/output",
+                           paimon_tables=("p=s3://warehouse/items",), payload={
+                               "AWS_SECRET_ACCESS_KEY": "coordinator-secret",
+                               "AWS_VIRTUAL_HOSTED_STYLE_REQUEST": "false",
+                           })
+        args = SimpleNamespace(ray_address="auto", timeout=5, concurrency=4, pool_size=2,
+                               scheduling_strategy="SPREAD")
+        with patch.dict(sys.modules, {"ray": ray}), ExitStack() as stack:
+            _, _, limit = _actor_job(stack, worker, args, dag=True)
+            self.assertEqual(limit, 2)
+        ray.put.assert_called_once_with({})
+        ray.remote.assert_called_once_with(
+            num_cpus=1, max_concurrency=2, max_restarts=0, max_task_retries=0,
+            scheduling_strategy="SPREAD",
         )
 
     def test_unresponsive_actor_is_removed_after_death_is_confirmed(self):
