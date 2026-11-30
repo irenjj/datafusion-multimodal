@@ -15,29 +15,80 @@ use lance_core::datatypes::BlobHandling;
 use lance_core::utils::address::RowAddress;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_index::scalar::FullTextSearchQuery;
+use lance_table::format::Fragment;
+use uuid::Uuid;
 
 use crate::lance_table::lance_scan_error;
 use crate::{InclusiveRowRange, LanceReadOnlyTable};
 
-use super::{FusedRow, RankedRow, SearchRequest, TextQuery};
+use super::{DISTANCE, FusedRow, RankedRow, SCORE, SearchRequest, TextQuery};
 
-const DISTANCE: &str = "_distance";
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Candidate {
+    pub(super) row: RankedRow,
+    pub(super) raw: f32,
+}
 
 pub(super) async fn search(
     table: &LanceReadOnlyTable,
     request: &SearchRequest,
 ) -> Result<(Vec<RankedRow>, Vec<RankedRow>)> {
-    let query = Float32Array::from(request.vector.clone());
-    let mut vector = narrow_scan(table, request)?;
-    vector
-        .nearest(&request.vector_column, &query, request.k)
-        .map_err(lance_scan_error)?;
+    let mut vector = vector_scan(table, request, None)?;
     table
         .select_vector_index(&request.vector_column, &mut vector)
         .await?;
-    let vector = ranked_rows(vector, DISTANCE, request.k);
+    let (vector, text) = search_candidates(table, request, None, vector).await?;
+    let rows = |hits: Vec<Candidate>| hits.into_iter().map(|hit| hit.row).collect();
+    Ok((rows(vector), rows(text)))
+}
+
+pub(super) async fn search_shard(
+    table: &LanceReadOnlyTable,
+    request: &SearchRequest,
+    fragments: &[Fragment],
+    vector_segments: &[Uuid],
+) -> Result<(Vec<Candidate>, Vec<Candidate>)> {
+    let mut vector = vector_scan(table, request, Some(fragments))?;
+    vector
+        .with_index_segments(vector_segments.to_vec())
+        .map_err(lance_scan_error)?;
+    // FixedSizeList<Float32> IVF-Flat computes actual distances. Probing all
+    // partitions makes local truncation independent of the fragment grouping.
+    vector.search_effort(1.0).map_err(lance_scan_error)?;
+    search_candidates(table, request, Some(fragments), vector).await
+}
+
+fn vector_scan(
+    table: &LanceReadOnlyTable,
+    request: &SearchRequest,
+    fragments: Option<&[Fragment]>,
+) -> Result<Scanner> {
+    let query = Float32Array::from(request.vector.clone());
+    let mut vector = narrow_scan(table, request, fragments)?;
+    vector
+        .nearest(&request.vector_column, &query, request.k)
+        .map_err(lance_scan_error)?;
+    // Lance's upper bound is exclusive. Move to the next Float32 to accept
+    // equality with the caller's threshold. Every finite score fits at f32::MAX.
+    let upper = request
+        .max_distance
+        .filter(|&max| max < f32::MAX)
+        .map(f32::next_up);
+    if upper.is_some() {
+        vector.distance_range(None, upper);
+    }
+    Ok(vector)
+}
+
+async fn search_candidates(
+    table: &LanceReadOnlyTable,
+    request: &SearchRequest,
+    fragments: Option<&[Fragment]>,
+    vector: Scanner,
+) -> Result<(Vec<Candidate>, Vec<Candidate>)> {
+    let vector = scored_rows(vector, DISTANCE, request.k);
     if let Some(text) = &request.text {
-        futures::try_join!(vector, text_search(table, request, text))
+        futures::try_join!(vector, text_search(table, request, fragments, text))
     } else {
         Ok((vector.await?, Vec::new()))
     }
@@ -46,18 +97,56 @@ pub(super) async fn search(
 async fn text_search(
     table: &LanceReadOnlyTable,
     request: &SearchRequest,
+    fragments: Option<&[Fragment]>,
     text: &TextQuery,
-) -> Result<Vec<RankedRow>> {
-    let mut scanner = narrow_scan(table, request)?;
+) -> Result<Vec<Candidate>> {
+    let k = request.k;
+    if fragments.is_none() {
+        return text_candidates(table, request, fragments, text, k).await;
+    }
+    // The native posting collector can cut through equal BM25 scores before
+    // the scanner sorts by row ID. Fetch past the entire boundary tie before
+    // this shard chooses the first k under our global ordering.
+    const MAX_FETCH: usize = 100_001;
+    let mut fetch = k + 1;
+    loop {
+        let mut hits = text_candidates(table, request, fragments, text, fetch).await?;
+        if hits.len() < fetch || !hits[k - 1].raw.total_cmp(&hits[k].raw).is_eq() {
+            hits.truncate(k);
+            return Ok(hits);
+        }
+        if fetch == MAX_FETCH {
+            return exec_err!(
+                "Lance BM25 top-k boundary tie exceeds {MAX_FETCH} candidates per shard"
+            );
+        }
+        fetch = (2 * fetch).min(MAX_FETCH);
+    }
+}
+
+async fn text_candidates(
+    table: &LanceReadOnlyTable,
+    request: &SearchRequest,
+    fragments: Option<&[Fragment]>,
+    text: &TextQuery,
+    fetch: usize,
+) -> Result<Vec<Candidate>> {
+    let mut scanner = narrow_scan(table, request, fragments)?;
+    // A row Match uses the scanner's entire logical BM25 index. The fragment
+    // selection restricts eligible rows, and leaves the corpus statistics global.
     let query = FullTextSearchQuery::new(text.query.clone())
         .with_column(text.column.clone())
         .map_err(lance_scan_error)?
-        .limit(Some(request.k as i64));
+        .limit(Some(fetch as i64));
     scanner.full_text_search(query).map_err(lance_scan_error)?;
-    ranked_rows(scanner, super::SCORE, request.k).await
+    scored_rows(scanner, SCORE, fetch).await
 }
 
-fn narrow_scan(table: &LanceReadOnlyTable, request: &SearchRequest) -> Result<Scanner> {
+fn narrow_scan(
+    table: &LanceReadOnlyTable,
+    request: &SearchRequest,
+    fragments: Option<&[Fragment]>,
+) -> Result<Scanner> {
     let mut scanner = table.dataset().scan();
     scanner
         .empty_project()
@@ -66,13 +155,19 @@ fn narrow_scan(table: &LanceReadOnlyTable, request: &SearchRequest) -> Result<Sc
         .with_row_id()
         .with_row_address()
         .prefilter(true);
+    if let Some(fragments) = fragments {
+        scanner.with_fragments(fragments.to_vec());
+    }
     if let Some(filter) = &request.filter {
         scanner.filter_expr(filter.clone());
     }
     Ok(scanner)
 }
 
-fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<&'a T> {
+pub(super) fn column<'a, T: Array + 'static>(
+    batch: &'a RecordBatch,
+    name: &str,
+) -> Result<&'a T> {
     batch
         .column_by_name(name)
         .and_then(|column| column.as_any().downcast_ref::<T>())
@@ -81,7 +176,7 @@ fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<
         })
 }
 
-async fn ranked_rows(scanner: Scanner, score: &str, k: usize) -> Result<Vec<RankedRow>> {
+async fn scored_rows(scanner: Scanner, score: &str, k: usize) -> Result<Vec<Candidate>> {
     let mut stream = scanner.try_into_stream().await.map_err(lance_scan_error)?;
     let mut ranked = Vec::with_capacity(k);
     while let Some(batch) = stream.try_next().await.map_err(lance_scan_error)? {
@@ -95,20 +190,30 @@ async fn ranked_rows(scanner: Scanner, score: &str, k: usize) -> Result<Vec<Rank
             if !raw.is_finite() {
                 return exec_err!("Lance search returned a non-finite score");
             }
-            let relevance = if score == DISTANCE { -raw } else { raw };
-            ranked.push((
-                RankedRow {
+            ranked.push(Candidate {
+                row: RankedRow {
                     row_key,
                     row_addr: Some(row_addr),
                 },
-                relevance,
-            ));
+                raw,
+            });
+            if ranked.len() > k {
+                return exec_err!("Lance search exceeded its shard top-k bound");
+            }
         }
     }
-    ranked.sort_unstable_by(|(left, a), (right, b)| {
-        b.total_cmp(a).then(left.row_key.cmp(&right.row_key))
-    });
-    Ok(ranked.into_iter().take(k).map(|(hit, _)| hit).collect())
+    ranked.sort_unstable_by(|left, right| compare(*left, *right, score == DISTANCE));
+    Ok(ranked)
+}
+
+pub(super) fn compare(
+    left: Candidate,
+    right: Candidate,
+    distance: bool,
+) -> std::cmp::Ordering {
+    let quality = left.raw.total_cmp(&right.raw);
+    let best_first = if distance { quality } else { quality.reverse() };
+    best_first.then(left.row.row_key.cmp(&right.row.row_key))
 }
 
 pub(super) fn scan_with_row_addrs(

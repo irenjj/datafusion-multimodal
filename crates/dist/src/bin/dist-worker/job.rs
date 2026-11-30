@@ -37,8 +37,9 @@ use datafusion_dist::{LanceBackfillJob, LanceIndexKind};
 use datafusion_lake::LakeMediaResolver;
 #[cfg(feature = "lake")]
 use datafusion_lake::{
-    LakeObjectStores, LakeTableOptions, LanceReadOnlyTable, PaimonReadOnlyTable,
-    backfill::BackfillReceipt, dist::LakeRuntimeConfig,
+    LakeObjectStores, LakeSearchCatalog, LakeTableOptions, LanceReadOnlyTable,
+    PaimonReadOnlyTable, backfill::BackfillReceipt, dist::LakeRuntimeConfig,
+    hybrid_search_function, vector_search_function,
 };
 #[cfg(feature = "lake")]
 use lance::dataset::builder::DatasetBuilder;
@@ -253,7 +254,7 @@ impl PlanningOptions {
         }
         #[cfg(feature = "lake")]
         let mut lance_bindings = Vec::new();
-        for (flag, name, source) in bindings {
+        for (flag, name, source, _version) in bindings {
             source.register_input(&ctx, input_stores)?;
             match flag {
                 "--table" => {
@@ -265,7 +266,7 @@ impl PlanningOptions {
                     .await?;
                 }
                 #[cfg(feature = "lake")]
-                "--lance-table" => lance_bindings.push((name, source)),
+                "--lance-table" => lance_bindings.push((name, source, _version)),
                 #[cfg(feature = "lake")]
                 "--paimon-table" => {
                     let table = PaimonReadOnlyTable::open_path(
@@ -291,16 +292,25 @@ impl PlanningOptions {
         if lake {
             let stores = lake_object_stores(&ctx, input_stores)?;
             register_lake_runtime(&ctx, &stores);
-            for (name, source) in lance_bindings {
-                let table = LanceReadOnlyTable::open_with_stores(
-                    source.0.as_str(),
-                    None,
-                    &LakeTableOptions::default(),
-                    &stores,
-                )
-                .await?;
-                ctx.register_table(name, Arc::new(table))?;
+            let catalog = Arc::new(LakeSearchCatalog::distributed_lance());
+            for (name, source, version) in lance_bindings {
+                let table = Arc::new(
+                    LanceReadOnlyTable::open_with_stores(
+                        source.0.as_str(),
+                        version,
+                        &LakeTableOptions::default(),
+                        &stores,
+                    )
+                    .await?,
+                );
+                catalog.register(name, Arc::clone(&table).into())?;
+                ctx.register_table(name, table)?;
             }
+            ctx.register_udtf(
+                "vector_search",
+                vector_search_function(Arc::clone(&catalog)),
+            );
+            ctx.register_udtf("hybrid_search", hybrid_search_function(catalog));
         }
         ctx.sql_with_options(&self.sql, read_only_sql())
             .await?
@@ -311,7 +321,7 @@ impl PlanningOptions {
     fn bindings(
         &self,
         ctx: &SessionContext,
-    ) -> Result<Vec<(&'static str, &str, Location)>> {
+    ) -> Result<Vec<(&'static str, &str, Location, Option<u64>)>> {
         let config = ctx.state();
         let catalog = &config.config_options().catalog;
         let groups = [
@@ -340,7 +350,12 @@ impl PlanningOptions {
                         "Paimon table bindings currently require a local path or file:// URI"
                     );
                 }
-                bindings.push((flag, name, Location::parse(path)?));
+                let (path, version) = if flag == "--lance-table" {
+                    lance_snapshot(path)?
+                } else {
+                    (path, None)
+                };
+                bindings.push((flag, name, Location::parse(path)?, version));
             }
         }
         if bindings.is_empty() {
@@ -349,6 +364,17 @@ impl PlanningOptions {
             );
         }
         Ok(bindings)
+    }
+}
+
+fn lance_snapshot(path: &str) -> Result<(&str, Option<u64>)> {
+    let Some((path, value)) = path.rsplit_once("#version=") else {
+        return Ok((path, None));
+    };
+    let version = value.parse::<u64>().ok().filter(|&version| version > 0);
+    match version {
+        Some(version) => Ok((path, Some(version))),
+        None => plan_err!("Lance table #version requires a positive dataset version"),
     }
 }
 

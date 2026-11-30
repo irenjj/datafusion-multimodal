@@ -108,6 +108,57 @@ The UDTFs require literal `Expr` arguments at `TableFunctionImpl::call_with_args
 
 Each route retrieves up to `k` indexed candidates. Fusion uses one-based ranks and `Float64` arithmetic, orders equal fused scores by ascending row key and returns `_score` as non-null `Float32`. The read plan fetches projected columns for the fused row ranges, restores fusion order and errors if a fused row key is missing. The exact vector oracles use single-partition IVF-flat indexes. Recall on approximate indexes depends on the engine and index configuration.
 
+### Indexed retrieval in the worker DAG
+
+Use a Lance binding with `dist-worker plan-dag` or the Ray SDK's `run_dag`. An optional
+`#version=N` suffix pins an explicit dataset version. Without a suffix, planning opens
+the latest snapshot once. Workers reopen that exact version using their local storage
+configuration and check the manifest and selected index IDs. The following examples
+assume a Lance dataset with `embedding`, `caption`, `camera` and `id` columns.
+
+```bash
+dist-worker plan-dag --lance-table 'items=/shared/items.lance#version=4' \
+  --sql "SELECT id, _distance, _score FROM vector_search('items','embedding','[1,0]',10,'camera = ''front''',0.32)" \
+  --workers 4 --output-root /shared/run/ --out search-job.json
+```
+
+```sql
+SELECT id, camera, _distance, _score FROM hybrid_search(
+  'items', 'embedding', '[1,0]', 'caption', 'rain storm',
+  10, 60, 1.0, 2.0, 'camera = ''front'''
+);
+```
+
+The worker accepts a fully covered Lance Float32 IVF-Flat index with L2, cosine or dot
+distance. It probes every IVF partition in the selected segments. Hybrid retrieval
+also requires a fully covered single-column row-level BM25 index. It uses plain Match
+terms and scores against the snapshot's entire indexed corpus before restricting hit
+eligibility. The worker rejects incomplete or overlapping segment coverage and data
+overlays that change either indexed column. Paimon retrieval uses the library's local API. Use the DAG entry point for
+distributed Lance retrieval.
+
+Both functions accept a literal scalar `filter_sql` with the comparisons, `IN`,
+null tests and boolean composition supported by Lance. The worker applies it inside
+each shard before either arm takes its top `k`. An outer `WHERE` filters the fused
+result. `vector_search` accepts optional fifth and sixth positional arguments
+`filter_sql` and inclusive `max_distance`. Use SQL NULL to skip the filter when
+supplying a threshold. The bound is rounded to Float32. Use `k` between 1 and
+10,000. The prefilter text has a 64 KiB limit and the encoded search has a 1 MiB
+limit. Candidate tasks use up to 64 disjoint fragment groups. The BM25 arm
+can read beyond its local top `k` to resolve a score tie at the cutoff. It fails if
+the cutoff tie is still open after 100,001 hits in one shard.
+
+The merge deduplicates by row ID in the pinned snapshot and takes a global top `k`
+per arm before applying weighted RRF. Equal raw arm scores and equal Float64 fused
+scores use ascending snapshot row ID. As in the library UDTF, `_score` is the
+Float32 result of summing `weight / (rrf_k + rank)` for the arms that return the row,
+with one-based ranks. The worker UDTFs also add nullable Float32 `_distance`
+containing Lance's raw vector-arm distance, ordered ascending. L2 is squared
+Euclidean distance, cosine is `1 - cosine_similarity` and dot is `1 - dot_product`.
+Rows outside the vector arm's global top `k` carry NULL distance. The merge late-reads
+projected source fields from the same snapshot. Use source resource keys to join
+identities across datasets or snapshots.
+
 ## Distributed Parquet worker
 
 Use an output root dedicated to a job. On restart reuse its SQL, input inventory and `--row-key` (`--df.split_row_key`). The worker supports filesystem paths by default. Enable `--features s3` for `s3://bucket/key` URLs. End an S3 input prefix with `/` to read multiple files. Paths must be accessible to every worker, for example on a shared filesystem. Use the runtime `AWS_*` environment for S3. Enable `--features ai` for the mock backend. Enable `--features ai-http` to select `DF_DIST_LLM_BACKEND=openai`. `DF_DIST_LLM_PROVIDER` selects the provider name, and `OPENAI_BASE_URL`, `OPENAI_API_KEY` and optional `OPENAI_CA_CERT_FILE` configure the HTTP backend at runtime. Set `OPENAI_CA_CERT_FILE` to a PEM file on the planner and workers when the endpoint uses a custom CA.

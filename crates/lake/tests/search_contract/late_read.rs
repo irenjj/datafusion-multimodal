@@ -10,7 +10,7 @@ use datafusion_execution::TaskContext;
 use datafusion_physical_plan::{collect, test::TestMemoryExec};
 use paimon::spec::ROW_ID_FIELD_NAME;
 
-use super::{FusedRow, FusedScoreExec};
+use super::{FusedRow, FusedScoreExec, OutputColumn};
 
 #[tokio::test]
 async fn null_paimon_row_id_errors_without_panicking() {
@@ -31,6 +31,7 @@ async fn null_paimon_row_id_errors_without_panicking() {
             row_addr: None,
             score: 1.0 / 61.0,
         }],
+        None,
     )
     .unwrap();
     let result = collect(Arc::new(plan), Arc::new(TaskContext::default())).await;
@@ -79,9 +80,10 @@ async fn late_read_discards_superset_rows_and_reports_missing_keys() {
         let plan = FusedScoreExec::try_new(
             input.clone(),
             schema.clone(),
-            vec![Some(0), None],
+            vec![OutputColumn::Source(0), OutputColumn::Score],
             ROW_ID_FIELD_NAME,
             fused,
+            None,
         )
         .unwrap();
         collect(Arc::new(plan), Arc::new(TaskContext::default()))

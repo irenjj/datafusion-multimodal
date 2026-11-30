@@ -128,7 +128,17 @@ impl LanceReadOnlyTable {
             .map_err(|e| plan_datafusion_err!("Cannot open Lance snapshot: {e}"))?;
         let raw = Schema::from(dataset.schema());
         let (schema, blobs) = lake_schema(&dataset, &raw)?;
-        let vector_indices = validate_indices(&dataset, &raw, options).await?;
+        let validated =
+            validate_indices(&dataset, &raw, &options.required_indices).await?;
+        let vector_indices = options
+            .required_indices
+            .iter()
+            .zip(validated)
+            .filter_map(|(spec, name)| match spec {
+                RequiredIndexSpec::Vector { column, .. } => Some((column.clone(), name)),
+                _ => None,
+            })
+            .collect();
 
         Ok(Self {
             dataset: Arc::new(dataset),
@@ -772,20 +782,20 @@ pub(crate) fn manifest_identity(manifest: &Manifest) -> String {
     hex::encode(hash.finalize())
 }
 
-async fn validate_indices(
+pub(crate) async fn validate_indices(
     dataset: &Dataset,
     schema: &Schema,
-    options: &LakeTableOptions,
-) -> Result<HashMap<String, String>> {
-    let mut vector_indices = HashMap::new();
-    if options.required_indices.is_empty() {
-        return Ok(vector_indices);
+    required_indices: &[RequiredIndexSpec],
+) -> Result<Vec<String>> {
+    let mut validated = Vec::with_capacity(required_indices.len());
+    if required_indices.is_empty() {
+        return Ok(validated);
     }
     let indices = dataset
         .load_indices()
         .await
         .map_err(|err| plan_datafusion_err!("Cannot load Lance index metadata: {err}"))?;
-    for required in &options.required_indices {
+    for required in required_indices {
         let column = required.column();
         let field = schema.field_with_name(column).map_err(|_| {
             plan_datafusion_err!("Lance index column {column:?} does not exist")
@@ -856,8 +866,8 @@ async fn validate_indices(
                             );
                         }
                     }
-                    vector_indices.insert(column.to_owned(), name.to_owned());
                 }
+                validated.push(name.to_owned());
                 ready = true;
                 break;
             }
@@ -869,5 +879,5 @@ async fn validate_indices(
             );
         }
     }
-    Ok(vector_indices)
+    Ok(validated)
 }

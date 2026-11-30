@@ -9,9 +9,11 @@
 //! This is not a public API and is for internal use only; see [API policy] for details.
 //! [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 
+mod distributed;
 mod exec;
 mod lance;
 mod paimon;
+mod snapshot;
 mod udtf;
 mod validate;
 
@@ -24,15 +26,22 @@ use datafusion_common::{
     Result, exec_err, internal_datafusion_err, plan_datafusion_err, plan_err,
 };
 use datafusion_expr::Expr;
+use serde::{Deserialize, Serialize};
 
 use crate::{LanceReadOnlyTable, PaimonReadOnlyTable, RequiredIndexSpec};
 
+pub use distributed::{
+    SEARCH_PROTOCOL_NAME, SEARCH_PROTOCOL_VERSION, SearchCandidatesExec, SearchMergeExec,
+    encode_search, rebuild_search,
+};
 pub use udtf::{hybrid_search_function, vector_search_function};
 
 const SCORE: &str = "_score";
+const DISTANCE: &str = "_distance";
 const DEFAULT_RRF_K: u64 = 60;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TextQuery {
     column: String,
     query: String,
@@ -46,7 +55,8 @@ struct TextQuery {
 /// This is not a public API and is for internal use only; see [API policy] for details.
 /// [API policy]: https://datafusion.apache.org/contributor-guide/api-health.html#internal-public-apis
 #[doc(hidden)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SearchRequest {
     vector_column: String,
     vector: Vec<f32>,
@@ -54,7 +64,9 @@ pub struct SearchRequest {
     k: usize,
     rrf_k: u64,
     vector_weight: f64,
+    #[serde(with = "distributed::filter_wire")]
     filter: Option<Expr>,
+    max_distance: Option<f32>,
 }
 
 /// A hit in a best-first list supplied to [`rrf_fuse`].
@@ -136,7 +148,7 @@ pub fn rrf_fuse(
 
 #[derive(Debug)]
 enum Engine {
-    Lance(LanceReadOnlyTable),
+    Lance(Arc<LanceReadOnlyTable>),
     Paimon(PaimonReadOnlyTable),
 }
 
@@ -182,6 +194,12 @@ impl PinnedLakeTable {
 
 impl From<LanceReadOnlyTable> for PinnedLakeTable {
     fn from(table: LanceReadOnlyTable) -> Self {
+        Self::from(Arc::new(table))
+    }
+}
+
+impl From<Arc<LanceReadOnlyTable>> for PinnedLakeTable {
+    fn from(table: Arc<LanceReadOnlyTable>) -> Self {
         Self(Engine::Lance(table))
     }
 }
@@ -202,9 +220,21 @@ impl From<PaimonReadOnlyTable> for PinnedLakeTable {
 #[derive(Debug, Default)]
 pub struct LakeSearchCatalog {
     tables: RwLock<HashMap<String, Arc<PinnedLakeTable>>>,
+    distributed_lance: bool,
 }
 
 impl LakeSearchCatalog {
+    /// Use deferred, shardable Lance retrieval with snapshot-bound index validation.
+    /// The searched columns determine the required indexes at physical planning.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn distributed_lance() -> Self {
+        Self {
+            distributed_lance: true,
+            ..Self::default()
+        }
+    }
+
     /// Register an open table. Re-registration replaces the name for future calls.
     ///
     /// # Errors

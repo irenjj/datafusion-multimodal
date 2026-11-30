@@ -31,11 +31,19 @@ use crate::scan::make_batch;
 
 use super::FusedRow;
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum OutputColumn {
+    Source(usize),
+    Score,
+    Distance,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct FusedScoreExec {
     input: Arc<dyn ExecutionPlan>,
     output: SchemaRef,
-    projection: Arc<[Option<usize>]>,
+    projection: Arc<[OutputColumn]>,
+    distances: Option<Arc<Float32Array>>,
     key_column: usize,
     fused: Arc<[FusedRow]>,
     properties: Arc<PlanProperties>,
@@ -45,10 +53,17 @@ impl FusedScoreExec {
     pub(super) fn try_new(
         input: Arc<dyn ExecutionPlan>,
         output: SchemaRef,
-        projection: Vec<Option<usize>>,
+        projection: Vec<OutputColumn>,
         key_column: &str,
         fused: Vec<FusedRow>,
+        distances: Option<Vec<Option<f32>>>,
     ) -> Result<Self> {
+        if distances
+            .as_ref()
+            .is_some_and(|values| values.len() != fused.len())
+        {
+            return internal_err!("Lake distance column does not align with fused rows");
+        }
         let schema = input.schema();
         let key_column = schema.index_of(key_column)?;
         if !matches!(
@@ -67,6 +82,7 @@ impl FusedScoreExec {
             input,
             output,
             projection: projection.into(),
+            distances: distances.map(|values| Arc::new(Float32Array::from(values))),
             key_column,
             fused: fused.into(),
             properties,
@@ -87,7 +103,10 @@ impl FusedScoreExec {
         let schema = stream.schema();
         let mut batches = Vec::new();
         let mut matched = 0u32;
-        let materialize_columns = self.projection.iter().any(Option::is_some);
+        let materialize_columns = self
+            .projection
+            .iter()
+            .any(|col| matches!(col, OutputColumn::Source(_)));
         while let Some(batch) = stream.try_next().await? {
             let keys = batch.column(self.key_column);
             let mut selected = Vec::new();
@@ -131,10 +150,17 @@ impl FusedScoreExec {
             .projection
             .iter()
             .map(|index| match index {
-                Some(index) => {
+                OutputColumn::Source(index) => {
                     Ok(take(selected.column(*index).as_ref(), &permutation, None)?)
                 }
-                None => Ok(Arc::clone(&scores)),
+                OutputColumn::Score => Ok(Arc::clone(&scores)),
+                OutputColumn::Distance => self
+                    .distances
+                    .clone()
+                    .map(|array| array as ArrayRef)
+                    .ok_or_else(|| {
+                        internal_datafusion_err!("Missing Lake distance column")
+                    }),
             })
             .collect::<Result<Vec<_>>>()?;
         make_batch(Arc::clone(&self.output), columns, self.fused.len())
