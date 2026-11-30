@@ -2,8 +2,7 @@
 // SPDX-FileCopyrightText: See the NOTICE file distributed with this work for additional information regarding copyright ownership
 // SPDX-FileContributor: Licensed to the Apache Software Foundation (ASF) under one or more contributor license agreements
 
-use std::collections::BTreeMap;
-
+use datafusion::arrow::array::Array;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::common::{Result, plan_err};
@@ -17,10 +16,14 @@ pub(super) enum Routing {
     Envelopes(EnvelopeRouting),
 }
 
-pub(super) struct Routed {
-    pub(super) data: Vec<RecordBatch>,
-    pub(super) dlq: Option<RecordBatch>,
-    pub(super) dlq_by_code: BTreeMap<String, u64>,
+#[derive(Clone, Copy)]
+pub(in crate::sink) struct Failure<'a> {
+    pub(super) key: &'a dyn Array,
+    pub(super) row: usize,
+    pub(super) column: &'a str,
+    pub(super) code: &'a str,
+    pub(super) message: &'a str,
+    pub(super) retryable: bool,
 }
 
 impl Routing {
@@ -51,15 +54,25 @@ impl Routing {
         }
     }
 
-    pub(super) fn route(&self, batches: &[RecordBatch]) -> Result<Routed> {
+    pub(super) fn dlq_schema(&self) -> Option<&SchemaRef> {
         match self {
-            Self::Plain(_) => Ok(Routed {
-                data: batches.to_vec(),
-                dlq: None,
-                dlq_by_code: BTreeMap::new(),
-            }),
+            Self::Plain(_) => None,
             #[cfg(feature = "ai")]
-            Self::Envelopes(routing) => routing.route(batches),
+            Self::Envelopes(routing) => Some(&routing.dlq_schema),
+        }
+    }
+
+    pub(super) fn route(
+        &self,
+        batch: RecordBatch,
+        failure: impl FnMut(Failure<'_>) -> Result<()>,
+    ) -> Result<RecordBatch> {
+        #[cfg(not(feature = "ai"))]
+        let _ = failure;
+        match self {
+            Self::Plain(_) => Ok(batch),
+            #[cfg(feature = "ai")]
+            Self::Envelopes(routing) => routing.route(&batch, failure),
         }
     }
 }
@@ -72,13 +85,8 @@ mod envelopes {
     use std::sync::Arc;
 
     use arrow_schema::extension::ExtensionType;
-    use datafusion::arrow::array::{
-        Array, ArrayRef, AsArray, BooleanArray, BooleanBuilder, StringBuilder,
-        UInt64Array, make_comparator,
-    };
-    use datafusion::arrow::compute::{
-        concat_batches, filter_record_batch, take, take_record_batch,
-    };
+    use datafusion::arrow::array::{AsArray, BooleanArray};
+    use datafusion::arrow::compute::filter_record_batch;
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use datafusion::common::plan_datafusion_err;
     use datafusion_ai::AiErrorType;
@@ -88,7 +96,7 @@ mod envelopes {
     #[derive(Debug)]
     pub(in crate::sink) struct EnvelopeRouting {
         pub(super) data_schema: SchemaRef,
-        dlq_schema: SchemaRef,
+        pub(super) dlq_schema: SchemaRef,
         key_index: usize,
         columns: Vec<usize>,
     }
@@ -159,119 +167,58 @@ mod envelopes {
             }))
         }
 
-        pub(super) fn route(&self, batches: &[RecordBatch]) -> Result<Routed> {
-            let mut data = Vec::with_capacity(batches.len());
-            let mut dlq_batches = Vec::new();
-            let mut dlq_by_code = BTreeMap::new();
-            for batch in batches {
-                let key = batch.column(self.key_index);
-                if key.logical_null_count() != 0 {
-                    return plan_err!(
-                        "df.split_row_key must be non-null for every output row"
-                    );
-                }
-                let mut success = vec![true; batch.num_rows()];
-                let mut columns = batch.columns().to_vec();
-                let mut dlq = DlqBuilder::default();
-                for &index in &self.columns {
-                    let envelope = batch.column(index).as_struct();
-                    let (_, children) = envelope.flatten();
-                    let [value, code, message, retryable] = children.as_slice() else {
-                        unreachable!()
-                    };
-                    let code = code.as_string::<i32>();
-                    let message = message.as_string::<i32>();
-                    let retryable = retryable.as_boolean();
-                    let name = self.data_schema.field(index).name();
-                    for (row, keep) in success.iter_mut().enumerate() {
-                        if code.is_null(row) {
-                            continue;
-                        }
-                        if message.is_null(row) || retryable.is_null(row) {
-                            return plan_err!(
-                                "Invalid error fields in df.ai_error column '{name}' at row {row}"
-                            );
-                        }
-                        *keep = false;
-                        let error_code = code.value(row);
-                        dlq.push(
-                            row,
-                            name,
-                            error_code,
-                            message.value(row),
-                            retryable.value(row),
-                        );
-                        *dlq_by_code.entry(error_code.to_owned()).or_default() += 1;
-                    }
-                    columns[index] = Arc::clone(value);
-                }
-                let batch = RecordBatch::try_new(Arc::clone(&self.data_schema), columns)?;
-                data.push(filter_record_batch(&batch, &BooleanArray::from(success))?);
-                if !dlq.rows.is_empty() {
-                    dlq_batches.push(dlq.finish(key, Arc::clone(&self.dlq_schema))?);
-                }
-            }
-            let dlq = if dlq_batches.is_empty() {
-                None
-            } else {
-                let batch = concat_batches(&self.dlq_schema, &dlq_batches)?;
-                let keys = batch.column(0);
-                let names = batch.column(1).as_string::<i32>();
-                let compare =
-                    make_comparator(keys.as_ref(), keys.as_ref(), Default::default())?;
-                let mut order: Vec<_> = (0..batch.num_rows()).collect();
-                order.sort_by(|&a, &b| {
-                    compare(a, b).then_with(|| names.value(a).cmp(names.value(b)))
-                });
-                let indices = UInt64Array::from_iter_values(
-                    order.into_iter().map(|row| row as u64),
+        pub(super) fn route(
+            &self,
+            batch: &RecordBatch,
+            mut failure: impl FnMut(Failure<'_>) -> Result<()>,
+        ) -> Result<RecordBatch> {
+            let key = batch.column(self.key_index);
+            if key.logical_null_count() != 0 {
+                return plan_err!(
+                    "df.split_row_key must be non-null for every output row"
                 );
-                Some(take_record_batch(&batch, &indices)?)
-            };
-            Ok(Routed {
-                data,
-                dlq,
-                dlq_by_code,
-            })
-        }
-    }
-
-    #[derive(Default)]
-    struct DlqBuilder {
-        rows: Vec<u64>,
-        columns: StringBuilder,
-        codes: StringBuilder,
-        messages: StringBuilder,
-        retryable: BooleanBuilder,
-    }
-
-    impl DlqBuilder {
-        fn push(
-            &mut self,
-            row: usize,
-            column: &str,
-            code: &str,
-            message: &str,
-            retryable: bool,
-        ) {
-            self.rows.push(row as u64);
-            self.columns.append_value(column);
-            self.codes.append_value(code);
-            self.messages.append_value(message);
-            self.retryable.append_value(retryable);
-        }
-
-        fn finish(mut self, key: &ArrayRef, schema: SchemaRef) -> Result<RecordBatch> {
-            Ok(RecordBatch::try_new(
-                schema,
-                vec![
-                    take(key.as_ref(), &UInt64Array::from(self.rows), None)?,
-                    Arc::new(self.columns.finish()),
-                    Arc::new(self.codes.finish()),
-                    Arc::new(self.messages.finish()),
-                    Arc::new(self.retryable.finish()),
-                ],
-            )?)
+            }
+            let mut success = vec![true; batch.num_rows()];
+            let mut columns = batch.columns().to_vec();
+            let mut has_failure = false;
+            for &index in &self.columns {
+                let envelope = batch.column(index).as_struct();
+                let (_, children) = envelope.flatten();
+                let [value, code, message, retryable] = children.as_slice() else {
+                    unreachable!()
+                };
+                let code = code.as_string::<i32>();
+                let message = message.as_string::<i32>();
+                let retryable = retryable.as_boolean();
+                let name = self.data_schema.field(index).name();
+                for (row, keep) in success.iter_mut().enumerate() {
+                    if code.is_null(row) {
+                        continue;
+                    }
+                    if message.is_null(row) || retryable.is_null(row) {
+                        return plan_err!(
+                            "Invalid error fields in df.ai_error column '{name}' at row {row}"
+                        );
+                    }
+                    *keep = false;
+                    has_failure = true;
+                    failure(Failure {
+                        key: key.as_ref(),
+                        row,
+                        column: name,
+                        code: code.value(row),
+                        message: message.value(row),
+                        retryable: retryable.value(row),
+                    })?;
+                }
+                columns[index] = Arc::clone(value);
+            }
+            let data = RecordBatch::try_new(Arc::clone(&self.data_schema), columns)?;
+            if has_failure {
+                Ok(filter_record_batch(&data, &BooleanArray::from(success))?)
+            } else {
+                Ok(data)
+            }
         }
     }
 }
