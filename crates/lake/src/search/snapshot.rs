@@ -180,6 +180,15 @@ impl SearchSnapshot {
         fragments: &[u32],
     ) -> Result<Vec<Uuid>> {
         let indices = dataset.load_indices().await.map_err(lance_scan_error)?;
+        let ids: BTreeSet<_> = indices.iter().map(|index| index.uuid).collect();
+        if self
+            .vector_segments
+            .iter()
+            .chain(&self.text_segments)
+            .any(|id| !ids.contains(id))
+        {
+            return exec_err!("Distributed Lance search index inventory changed");
+        }
         let selected = indices
             .iter()
             .filter(|index| {
@@ -215,16 +224,6 @@ impl SearchSnapshot {
             || fragment_ids(dataset)? != self.fragments
         {
             return exec_err!("Distributed Lance search reopened a different snapshot");
-        }
-        let indices = dataset.load_indices().await.map_err(lance_scan_error)?;
-        let ids: BTreeSet<_> = indices.iter().map(|index| index.uuid).collect();
-        if self
-            .vector_segments
-            .iter()
-            .chain(&self.text_segments)
-            .any(|id| !ids.contains(id))
-        {
-            return exec_err!("Distributed Lance search index inventory changed");
         }
         Ok(Arc::new(table))
     }

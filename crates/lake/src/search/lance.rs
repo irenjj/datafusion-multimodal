@@ -112,7 +112,8 @@ async fn text_search(
     let mut fetch = k + 1;
     loop {
         let mut hits = text_candidates(table, request, fragments, text, fetch).await?;
-        if hits.len() < fetch || !hits[k - 1].raw.total_cmp(&hits[k].raw).is_eq() {
+        if hits.len() < fetch || !hits[k - 1].raw.total_cmp(&hits[fetch - 1].raw).is_eq()
+        {
             hits.truncate(k);
             return Ok(hits);
         }

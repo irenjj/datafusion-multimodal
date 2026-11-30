@@ -393,19 +393,13 @@ impl Lane {
         self.ordered.insert(hit);
     }
 
-    fn finish(self, candidates: &Candidates) -> Result<Vec<CandidateHit>> {
+    fn finish(self) -> Vec<CandidateHit> {
         drop(self.by_pk);
         self.ordered
             .into_iter()
-            .map(|ranked| {
-                let frame = Arc::unwrap_or_clone(ranked.frame);
-                if !candidates.contains(&frame.month, frame.trip_id, frame.trip_ts_sec) {
-                    return exec_err!("Ranked frame failed exact candidate membership");
-                }
-                Ok(CandidateHit {
-                    evidence: frame,
-                    distance: f64::from(ranked.distance),
-                })
+            .map(|ranked| CandidateHit {
+                evidence: Arc::unwrap_or_clone(ranked.frame),
+                distance: f64::from(ranked.distance),
             })
             .collect()
     }
@@ -559,9 +553,6 @@ pub async fn search_candidates(
             }
         }
     }
-    result.lanes = lanes
-        .into_iter()
-        .map(|lane| lane.finish(&candidates))
-        .collect::<Result<_>>()?;
+    result.lanes = lanes.into_iter().map(Lane::finish).collect();
     Ok(result)
 }
