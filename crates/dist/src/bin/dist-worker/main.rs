@@ -26,6 +26,8 @@ mod dag;
 mod job;
 mod local;
 mod replay;
+#[cfg(feature = "lake")]
+mod semantic;
 mod serve;
 
 use job::{PlanningOptions, StageJob};
@@ -57,6 +59,7 @@ fn usage() -> String {
         + "\ndist-worker prepare-lance-backfill --dataset PATH_OR_URI --stage-output-root ROOT --out JOB"
         + "\ndist-worker write-lance-backfill-unit --job JOB --fragment-id N --attempt-id N"
         + "\ndist-worker finalize-lance-backfill --job JOB [--receipts FILE|-]"
+        + "\ndist-worker semantic-search  # reads df-lance-candidate-search-v1 JSON from stdin"
         + "\ndist-worker build-lance-index --dataset PATH_OR_URI --column COL --kind vector|fts [--num-partitions N] [--metric l2|cosine|dot] [--name NAME]";
     usage
 }
@@ -245,6 +248,11 @@ async fn run(command: &str, args: Result<Arguments>) -> Result<()> {
             write_json(io::stdout().lock(), &report)
         }
         #[cfg(feature = "lake")]
+        "semantic-search" => {
+            args.finish()?;
+            semantic::run().await
+        }
+        #[cfg(feature = "lake")]
         "backfill-lance" => {
             let dataset = args.required("--dataset")?;
             let root = args.required("--stage-output-root")?;
@@ -351,7 +359,8 @@ async fn run(command: &str, args: Result<Arguments>) -> Result<()> {
             )
         }
         #[cfg(not(feature = "lake"))]
-        "backfill-lance"
+        "semantic-search"
+        | "backfill-lance"
         | "prepare-lance-backfill"
         | "write-lance-backfill-unit"
         | "finalize-lance-backfill"

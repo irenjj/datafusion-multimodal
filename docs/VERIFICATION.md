@@ -774,6 +774,57 @@ jq -r '.artifacts[] | "\(.sha256)  \(.path)"' "ai-contract-$revision.json" | sha
 
 A failed command leaves its log and returns its exit code. A moved revision or an unexpected dirty tree prevents publication of a manifest. `--allow-dirty` marks local diagnostic evidence `source_dirty: true` if edits are present.
 
+## Candidate-constrained Lance recall
+
+Build `dist-worker` with `--features lake,s3`. Call `dist-worker semantic-search`
+with a single `df-lance-candidate-search-v1` JSON request on stdin. The command
+writes one JSON receipt after all lanes finish and the candidate Parquet object
+set is revalidated.
+
+```json
+{
+  "protocol": "df-lance-candidate-search-v1",
+  "dataset": "/fixture/frames.lance",
+  "lance_version": 1,
+  "candidate_parquet_uri": "/fixture/candidates/",
+  "candidate_row_count": 3,
+  "max_metadata_rows": 10000,
+  "queries": [
+    {"vector":[1, 0, 0], "top_k":10, "camera_types":[1], "max_distance":0.5}
+  ]
+}
+```
+
+Use local paths or S3 URIs with process-local object store settings. Supply a
+task-owned Parquet directory containing `trip_id` (Int64), `month` (Utf8),
+`start_trip_ts_sec` (Int64) and `end_trip_ts_sec` (Int64), in that order. Time
+ranges include both endpoints. Omit `lance_version` to pin latest once for the
+whole request. Use a positive `max_metadata_rows` to fail the whole command
+when the scanner emits more metadata rows than allowed. Lance can read ahead
+in storage pages, so this is a logical row budget.
+
+The receipt identifies the dataset, pinned manifest path/version and the
+candidate object set. Intervals are merged by trip and month without expanding
+them into seconds. The scanner projects frame metadata with a month gate.
+It fetches embeddings by pinned Lance row ID in batches of up to 4,096 rows
+after exact trip, month, time and camera eligibility checks. It uses the
+Lance Dot kernel on fixed-size Float16 or Float32 embeddings, with the query
+cast to the stored element type. Each of 1–8 lanes returns up to its Top-K
+distinct PKs in ascending raw distance, then ascending PK. Returned rows
+include source bag identity, camera and frame timestamps. The receipt reports
+logical metadata rows, vector rows/batches, and per-lane hits. Space scales
+with the number of candidate ranges and the sum of lane Top-K bounds.
+
+This command works on unindexed Lance snapshots. It has no Bloom stage,
+approximate index or fragment-local truncation. It is a separate entry point
+from the indexed retrieval table functions.
+
+```bash
+cargo nextest run --locked --cargo-profile ci -p datafusion-dist \
+  --features lake,s3 --test worker -E 'test(semantic::)'
+```
+
+
 ## Shuffle and local DAG
 
 Run the generated-fixture suite with each feature combination.

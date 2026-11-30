@@ -20,6 +20,8 @@ mod paimon_table;
 mod scan;
 #[doc(hidden)]
 pub mod search;
+#[doc(hidden)]
+pub mod semantic;
 mod split;
 mod stores;
 mod validation;
