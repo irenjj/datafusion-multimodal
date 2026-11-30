@@ -324,6 +324,7 @@ async fn check_projection_filter_and_limit(table: Arc<dyn TableProvider>) {
 
     let id = col("id");
     let label = col("label");
+    let flag = col("flag");
     let cases: Vec<(Expr, &[i32])> = vec![
         (id.clone().eq(lit(4)), &[4]),
         (lit(4).not_eq(id.clone()), &[0, 1, 2, 3, 5]),
@@ -334,6 +335,12 @@ async fn check_projection_filter_and_limit(table: Arc<dyn TableProvider>) {
         (id.clone().in_list(vec![lit(3), lit(5)], false), &[3, 5]),
         (label.clone().is_null(), &[1, 4]),
         (label.clone().is_not_null(), &[0, 2, 3, 5]),
+        (flag.clone(), &[0, 5]),
+        (Expr::Not(Box::new(flag.clone())), &[2, 3]),
+        (
+            Expr::Not(Box::new(flag.or(label.clone().eq(lit("b"))))),
+            &[3],
+        ),
         (id.clone().gt(lit(0)).and(id.clone().lt(lit(4))), &[1, 2, 3]),
         (id.clone().eq(lit(0)).or(id.clone().eq(lit(5))), &[0, 5]),
         (Expr::Not(Box::new(label.clone().eq(lit("a")))), &[2, 3]),
@@ -376,7 +383,10 @@ async fn check_projection_filter_and_limit(table: Arc<dyn TableProvider>) {
     assert!(limited.iter().all(|batch| batch.num_columns() == 0));
     assert_eq!(limited.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
 
-    let unsupported = (col("id") + lit(1)).eq(lit(3));
+    let unsupported = col("label").like(lit("b%"));
+    let exact = col("id").gt(lit(0));
+    let mixed_or = col("id").eq(lit(1)).or(unsupported.clone());
+    let mixed_not = Expr::Not(Box::new(exact.clone().and(unsupported.clone())));
     let session = TestSession::default();
     assert!(matches!(
         table
@@ -389,26 +399,40 @@ async fn check_projection_filter_and_limit(table: Arc<dyn TableProvider>) {
             .await,
         Err(DataFusionError::NotImplemented(_))
     ));
-    assert!(matches!(
-        table.supports_filters_pushdown(&[&unsupported]),
-        Err(DataFusionError::NotImplemented(_))
-    ));
+    assert_eq!(
+        table
+            .supports_filters_pushdown(&[&unsupported, &exact, &mixed_or, &mixed_not])
+            .unwrap(),
+        [
+            TableProviderFilterPushDown::Unsupported,
+            TableProviderFilterPushDown::Exact,
+            TableProviderFilterPushDown::Unsupported,
+            TableProviderFilterPushDown::Unsupported,
+        ],
+    );
 
     let source = provider_as_source(table);
     let logical = LogicalPlanBuilder::scan("lake", Arc::clone(&source), None)
         .unwrap()
-        .filter(unsupported)
+        .filter(exact.and(unsupported))
         .unwrap()
         .build()
         .unwrap();
-    let err = Optimizer::new()
+    let optimized = Optimizer::new()
         .optimize(logical, &OptimizerContext::new(), |_, _| {})
-        .unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("Lake cannot push down scalar filter"),
-        "{err}"
-    );
+        .unwrap();
+    let LogicalPlan::Filter(residual) = optimized else {
+        panic!("expected a residual filter above the lake scan: {optimized}");
+    };
+    assert!(matches!(residual.predicate, Expr::Like(_)));
+    let LogicalPlan::TableScan(pushed) = residual.input.as_ref() else {
+        panic!(
+            "expected a pushed filter in the table scan: {}",
+            residual.input
+        );
+    };
+    assert_eq!(pushed.filters.len(), 1);
+    assert!(matches!(pushed.filters[0], Expr::BinaryExpr(_)));
 
     let logical = LogicalPlanBuilder::scan("lake", source, None)
         .unwrap()

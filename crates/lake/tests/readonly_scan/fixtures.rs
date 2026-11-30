@@ -6,7 +6,9 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Array, FixedSizeListArray, Int32Array, RecordBatch, StringArray};
+use arrow::array::{
+    Array, BooleanArray, FixedSizeListArray, Int32Array, RecordBatch, StringArray,
+};
 use arrow::datatypes::{Field, Float32Type, Schema};
 use datafusion_catalog::{Session, TableProvider};
 use datafusion_datasource::file_scan_config::FileScanConfig;
@@ -18,7 +20,8 @@ use lance_table_runtime::write::{InsertBuilder, WriteMode, WriteParams};
 use lance_testing::datafusion::TestSession;
 use paimon::catalog::Identifier;
 use paimon::spec::{
-    DataType, FloatType, IntType, Schema as PaimonSchema, VarCharType, VectorType,
+    BooleanType, DataType, FloatType, IntType, Schema as PaimonSchema, VarCharType,
+    VectorType,
 };
 use paimon::{Catalog, CatalogOptions, FileSystemCatalog, Options, Table};
 
@@ -36,12 +39,21 @@ pub(super) fn scalar_rows(start: i32) -> RecordBatch {
             Field::new("label", arrow::datatypes::DataType::Utf8, true),
             Field::new("part", arrow::datatypes::DataType::Utf8, false),
             Field::new("vector", vectors.data_type().clone(), true),
+            Field::new("flag", arrow::datatypes::DataType::Boolean, true),
         ])),
         vec![
             Arc::new(Int32Array::from_iter_values(start..start + 6)),
             Arc::new(labels),
             Arc::new(parts),
             Arc::new(vectors),
+            Arc::new(BooleanArray::from(vec![
+                Some(true),
+                None,
+                Some(false),
+                Some(false),
+                None,
+                Some(true),
+            ])),
         ],
     )
     .unwrap()
@@ -58,6 +70,7 @@ pub(super) fn scalar_paimon_schema() -> paimon::spec::SchemaBuilder {
                 VectorType::new(2, DataType::Float(FloatType::new())).unwrap(),
             ),
         )
+        .column("flag", DataType::Boolean(BooleanType::new()))
         .partition_keys(["part"])
         .option("file.format", "parquet")
 }
